@@ -495,6 +495,7 @@ struct server_slot {
         }
         generated_tokens.clear();
         generated_token_probs.clear();
+        forced_tokens.clear();
         json_schema = json();
 
         task_prev = std::move(task);
@@ -680,9 +681,11 @@ struct server_slot {
                 }
             } else {
                 llama_pos pos0 = prompt.tokens.pos_next();
-                add_ok &= batch.add(id, sampled, pos0++, true, false);
-                for (const llama_token tok : forced_tokens) {
-                    add_ok &= batch.add(id, tok, pos0++, true, false);
+
+                // only the last token of the batch needs logits
+                add_ok &= batch.add(id, sampled, pos0++, forced_tokens.empty(), false);
+                for (size_t i = 0; i < forced_tokens.size(); ++i) {
+                    add_ok &= batch.add(id, forced_tokens[i], pos0++, i + 1 == forced_tokens.size(), false);
                 }
                 if (!forced_tokens.empty()) {
                     i_batch = batch.size() - 1;
@@ -4922,7 +4925,7 @@ private:
 
             // jump-forward: append the tokens that the grammar forces next. They are evaluated
             // together with the sampled token in the next batch, which skips their own sampling step.
-            if (slot.spec_draft.empty() && !slot.task->params.sampling.grammar.empty() && getenv("GGML_SERVER_NO_JUMP_FORWARD") == nullptr) {
+            if (slot.spec_draft.empty() && !slot.task->params.sampling.grammar.empty()) {
                 int n_forced_max = 16;
 
                 const int n_remaining = slot.n_remaining();
@@ -4930,11 +4933,11 @@ private:
                     n_forced_max = std::min(n_forced_max, n_remaining);
                 }
 
-                for (int i = 0; i < n_forced_max; ++i) {
-                    llama_token tok = LLAMA_TOKEN_NULL;
-                    if (!common_sampler_grammar_forced(slot.smpl.get(), tok)) {
-                        break;
-                    }
+                std::vector<llama_token> forced_run(std::min<size_t>(16, (size_t) n_forced_max));
+                const size_t n_forced_run = common_sampler_grammar_forced_tokens(slot.smpl.get(), forced_run.data(), forced_run.size());
+
+                for (size_t i = 0; i < n_forced_run; ++i) {
+                    const llama_token tok = forced_run[i];
 
                     common_sampler_accept(slot.smpl.get(), tok, true);
 
