@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-vocab.h"
 #include "llama-sampler.h"
+#include "unicode.h"
 
 #include <cmath>
 #include <algorithm>
@@ -1609,6 +1610,106 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
     }
 }
 
+// Returns true iff exactly one next code point is possible and no token element can be accepted.
+bool llama_grammar_forced_char(const struct llama_grammar * grammar, uint32_t & chr) {
+    GGML_ASSERT(grammar != nullptr);
+
+    if (grammar->awaiting_trigger || grammar->stacks.empty()) {
+        return false;
+    }
+
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;
+
+    for (const auto & stack : grammar->stacks) {
+        if (stack.empty()) {
+            // EOG is also accepted
+            return false;
+        }
+
+        const llama_grammar_element * pos = stack.back();
+
+        if (pos->type == LLAMA_GRETYPE_TOKEN || pos->type == LLAMA_GRETYPE_TOKEN_NOT) {
+            return false;
+        }
+
+        GGML_ASSERT(pos->type == LLAMA_GRETYPE_CHAR || pos->type == LLAMA_GRETYPE_CHAR_NOT || pos->type == LLAMA_GRETYPE_CHAR_ANY);
+
+        // code point ranges of the char class, mirroring llama_grammar_match_char
+        std::vector<std::pair<uint32_t, uint32_t>> cur;
+        const llama_grammar_element * start = pos;
+
+        for (;;) {
+            if (pos[1].type == LLAMA_GRETYPE_CHAR_RNG_UPPER) {
+                if (pos->value <= pos[1].value) {
+                    cur.emplace_back(pos->value, pos[1].value);
+                }
+                pos += 2;
+            } else if (pos->type == LLAMA_GRETYPE_CHAR_ANY) {
+                cur.emplace_back(0, 0x10FFFF);
+                pos += 1;
+            } else {
+                cur.emplace_back(pos->value, pos->value);
+                pos += 1;
+            }
+
+            if (pos->type != LLAMA_GRETYPE_CHAR_ALT) {
+                break;
+            }
+        }
+
+        std::sort(cur.begin(), cur.end());
+
+        std::vector<std::pair<uint32_t, uint32_t>> merged;
+        for (const auto & range : cur) {
+            if (!merged.empty() && range.first <= merged.back().second + 1) {
+                merged.back().second = std::max(merged.back().second, range.second);
+            } else {
+                merged.push_back(range);
+            }
+        }
+
+        if (start->type == LLAMA_GRETYPE_CHAR_NOT) {
+            // complement within the Unicode range
+            std::vector<std::pair<uint32_t, uint32_t>> inverted;
+            uint32_t next = 0;
+
+            for (const auto & range : merged) {
+                if (range.first > next) {
+                    inverted.emplace_back(next, range.first - 1);
+                }
+                next = range.second + 1;
+            }
+
+            if (next <= 0x10FFFF) {
+                inverted.emplace_back(next, 0x10FFFF);
+            }
+
+            merged.swap(inverted);
+        }
+
+        ranges.insert(ranges.end(), merged.begin(), merged.end());
+    }
+
+    // union across stacks
+    std::sort(ranges.begin(), ranges.end());
+
+    std::vector<std::pair<uint32_t, uint32_t>> merged;
+    for (const auto & range : ranges) {
+        if (!merged.empty() && range.first <= merged.back().second + 1) {
+            merged.back().second = std::max(merged.back().second, range.second);
+        } else {
+            merged.push_back(range);
+        }
+    }
+
+    if (merged.size() != 1 || merged.front().first != merged.front().second) {
+        return false;
+    }
+
+    chr = merged.front().first;
+    return true;
+}
+
 bool llama_grammar_forced_token(const struct llama_grammar * grammar, llama_token & token_out) {
     GGML_ASSERT(grammar != nullptr);
     GGML_ASSERT(grammar->vocab != nullptr);
@@ -1636,11 +1737,25 @@ bool llama_grammar_forced_token(const struct llama_grammar * grammar, llama_toke
     std::vector<std::pair<std::vector<uint32_t>, llama_partial_utf8>> candidates_decoded;
     llama_grammar_candidates candidates_grammar;
 
-    const size_t n_vocab = vocab.n_tokens();
-    candidates_decoded.reserve(n_vocab);
-    candidates_grammar.reserve(n_vocab);
+    std::vector<llama_token> all_ids;
 
-    for (llama_token id = 0; id < (llama_token) n_vocab; ++id) {
+    const std::vector<llama_token> * ids = nullptr;
+
+    uint32_t chr = 0;
+    // code points above U+10FFFF are not valid UTF-8, so scan the full vocab instead
+    if (grammar->partial_utf8.n_remain == 0 && llama_grammar_forced_char(grammar, chr) && chr <= 0x10FFFF) {
+        const std::string cpt = unicode_cpt_to_utf8(chr);
+        ids = &vocab.token_bucket_by_first_byte((uint8_t) cpt[0]);
+    } else {
+        all_ids.resize(vocab.n_tokens());
+        std::iota(all_ids.begin(), all_ids.end(), 0);
+        ids = &all_ids;
+    }
+
+    candidates_decoded.reserve(ids->size());
+    candidates_grammar.reserve(ids->size());
+
+    for (const llama_token id : *ids) {
         if (vocab.is_eog(id)) {
             continue;
         }
@@ -1678,6 +1793,86 @@ bool llama_grammar_forced_token(const struct llama_grammar * grammar, llama_toke
     }
 
     return false;
+}
+
+size_t llama_grammar_forced_token_run(const struct llama_grammar * grammar, llama_token * out, size_t max_tokens) {
+    GGML_ASSERT(grammar != nullptr);
+    GGML_ASSERT(grammar->vocab != nullptr);
+
+    if (max_tokens == 0 || out == nullptr || grammar->awaiting_trigger || grammar->stacks.empty()) {
+        return 0;
+    }
+
+    const llama_vocab & vocab = *grammar->vocab;
+
+    llama_token single = LLAMA_TOKEN_NULL;
+
+    auto forced_single = [&]() -> size_t {
+        if (llama_grammar_forced_token(grammar, single)) {
+            out[0] = single;
+            return 1;
+        }
+        return 0;
+    };
+
+    // a partial code point can only be resolved by a single token
+    if (grammar->partial_utf8.n_remain != 0) {
+        return forced_single();
+    }
+
+    // collect the run of code points that the grammar forces
+    std::string chars;
+    {
+        llama_grammar cur = *grammar;
+
+        for (int i = 0; i < 128; ++i) {
+            uint32_t chr = 0;
+            if (!llama_grammar_forced_char(&cur, chr) || chr > 0x10FFFF) {
+                break;
+            }
+
+            chars += unicode_cpt_to_utf8(chr);
+            llama_grammar_accept(&cur, chr);
+        }
+    }
+
+    if (chars.empty()) {
+        return forced_single();
+    }
+
+    size_t n_out = 0;
+    size_t pos   = 0;
+
+    while (pos < chars.size() && n_out < max_tokens) {
+        const uint8_t b = (uint8_t) chars[pos];
+
+        llama_token best     = LLAMA_TOKEN_NULL;
+        size_t      best_len = 0;
+
+        for (const llama_token id : vocab.token_bucket_by_first_byte(b)) {
+            const std::string & piece = vocab.token_to_piece(id);
+            if (piece.size() <= best_len || piece.size() > chars.size() - pos) {
+                continue;
+            }
+            if (chars.compare(pos, piece.size(), piece) == 0) {
+                best     = id;
+                best_len = piece.size();
+            }
+        }
+
+        if (best_len == 0) {
+            break;
+        }
+
+        out[n_out++] = best;
+        pos += best_len;
+    }
+
+    if (n_out == 0) {
+        return forced_single();
+    }
+
+    return n_out;
 }
 
 void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token) {

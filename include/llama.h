@@ -1565,6 +1565,9 @@ extern "C" {
     /// @details Jump-forward support: if the grammar sampler inside a sampler chain allows exactly one next token, return it.
     LLAMA_API bool llama_sampler_grammar_forced_token(struct llama_sampler * smpl, llama_token * token_out);
 
+    /// @details Jump-forward support: write up to max_tokens tokens forced by the grammar sampler, return the count.
+    LLAMA_API size_t llama_sampler_grammar_forced_tokens(struct llama_sampler * smpl, llama_token * out, size_t max_tokens);
+
     LLAMA_API struct llama_sampler * llama_sampler_init_grammar_lazy_patterns(
         const struct llama_vocab * vocab,
                       const char * grammar_str,

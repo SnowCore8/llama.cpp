@@ -860,6 +860,14 @@ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl) {
     return llama_sampler_get_seed(gsmpl->chain);
 }
 
+size_t common_sampler_grammar_forced_tokens(struct common_sampler * gsmpl, llama_token * out, size_t max_tokens) {
+    if (gsmpl == nullptr || gsmpl->grmr == nullptr) {
+        return 0;
+    }
+
+    return llama_sampler_grammar_forced_tokens(gsmpl->grmr, out, max_tokens);
+}
+
 bool common_sampler_grammar_forced(struct common_sampler * gsmpl, llama_token & token_out) {
     if (gsmpl == nullptr || gsmpl->grmr == nullptr) {
         return false;

@@ -8,6 +8,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cctype>
 #include <cfloat>
@@ -2153,6 +2154,7 @@ struct llama_vocab::impl {
 
     std::vector<llama_token> cache_special_tokens;
     std::vector<std::string> cache_token_to_piece; // llama_token_to_piece(special = true);
+    std::array<std::vector<llama_token>, 256> token_buckets_by_first_byte; // token ids grouped by the first byte of the piece
     struct pair_hash {
         size_t operator()(const std::pair<std::string, std::string> & p) const {
             return std::hash<std::string>{}(p.first) ^  //create some hash for pair
@@ -2225,6 +2227,8 @@ struct llama_vocab::impl {
 
     // use cached data
     const std::string & token_to_piece(llama_token token) const;
+
+    const std::vector<llama_token> & token_bucket_by_first_byte(uint8_t first_byte) const;
 
     int32_t detokenize(
             const llama_token * tokens,
@@ -3451,6 +3455,22 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
         LLAMA_LOG_INFO("%s: token to piece cache size = %.4f MB\n", __func__, size_cache / 1024.0 / 1024.0);
     }
 
+    // build token buckets by the first byte of the piece
+    {
+        for (llama_token id = 0; id < (llama_token) n_tokens; ++id) {
+            if (is_eog(id)) {
+                continue;
+            }
+
+            const std::string & piece = cache_token_to_piece[id];
+            if (piece.empty()) {
+                continue;
+            }
+
+            token_buckets_by_first_byte[(uint8_t) piece[0]].push_back(id);
+        }
+    }
+
     // Handle per token attributes
     //NOTE: Each model customizes per token attributes.
     //NOTE: Per token attributes are missing from the GGUF file.
@@ -4206,6 +4226,10 @@ const std::string & llama_vocab::impl::token_to_piece(llama_token token) const {
     return cache_token_to_piece.at(token);
 }
 
+const std::vector<llama_token> & llama_vocab::impl::token_bucket_by_first_byte(uint8_t first_byte) const {
+    return token_buckets_by_first_byte[first_byte];
+}
+
 int32_t llama_vocab::impl::detokenize(
                const llama_token * tokens,
                          int32_t   n_tokens,
@@ -4675,6 +4699,10 @@ std::vector<llama_token> llama_vocab::tokenize(
 
 const std::string & llama_vocab::token_to_piece(llama_token token) const {
     return pimpl->token_to_piece(token);
+}
+
+const std::vector<llama_token> & llama_vocab::token_bucket_by_first_byte(uint8_t first_byte) const {
+    return pimpl->token_bucket_by_first_byte(first_byte);
 }
 
 int32_t llama_vocab::token_to_piece(llama_token token, char * buf, int32_t length, int32_t lstrip, bool special) const {

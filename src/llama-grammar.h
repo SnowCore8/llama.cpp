@@ -84,9 +84,15 @@ std::vector<llama_grammar_candidate> llama_grammar_reject_candidates_for_stack(
         const llama_grammar_stack      & stack,
         const llama_grammar_candidates & candidates);
 
-// Jump-forward support: if the grammar state allows exactly one next token, return it.
-// Returns false when there are zero or more than one possible next tokens.
+// Returns true iff exactly one next code point is possible and no token element can be accepted.
+bool llama_grammar_forced_char(const struct llama_grammar * grammar, uint32_t & chr);
+
+// Jump-forward support: if the grammar accepts exactly one next token, return it.
+// Returns false when zero or more than one token is accepted.
 bool llama_grammar_forced_token(const struct llama_grammar * grammar, llama_token & token_out);
+
+// Jump-forward support: collect a run of tokens that the grammar forces. Returns the number written to out.
+size_t llama_grammar_forced_token_run(const struct llama_grammar * grammar, llama_token * out, size_t max_tokens);
 
 struct llama_grammar_parser {
     const llama_vocab * vocab;

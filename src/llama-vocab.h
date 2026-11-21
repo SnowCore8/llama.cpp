@@ -203,6 +203,9 @@ struct llama_vocab {
     // use cached data
     const std::string & token_to_piece(llama_token token) const;
 
+    // token ids grouped by the first byte of the piece, sorted ascending and EOG excluded
+    const std::vector<llama_token> & token_bucket_by_first_byte(uint8_t first_byte) const;
+
     int32_t detokenize(
             const llama_token * tokens,
                       int32_t   n_tokens,

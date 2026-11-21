@@ -99,6 +99,9 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 // jump-forward: if the grammar sampler allows exactly one next token, return it
 bool common_sampler_grammar_forced(struct common_sampler * gsmpl, llama_token & token_out);
 
+// jump-forward: collect a run of grammar-forced tokens, returns the count
+size_t common_sampler_grammar_forced_tokens(struct common_sampler * gsmpl, llama_token * out, size_t max_tokens);
+
 // helpers
 
 // access the internal list of current candidate tokens

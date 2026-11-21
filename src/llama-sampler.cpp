@@ -2850,6 +2850,33 @@ static bool llama_sampler_grammar_forced_walk(struct llama_sampler * smpl, llama
     return false;
 }
 
+size_t llama_sampler_grammar_forced_tokens(struct llama_sampler * smpl, llama_token * out, size_t max_tokens) {
+    if (smpl == nullptr || smpl->iface == nullptr || out == nullptr || max_tokens == 0) {
+        return 0;
+    }
+
+    if (smpl->iface == &llama_sampler_chain_i) {
+        const int32_t n = llama_sampler_chain_n(smpl);
+        for (int32_t i = 0; i < n; ++i) {
+            const size_t res = llama_sampler_grammar_forced_tokens(llama_sampler_chain_get(smpl, i), out, max_tokens);
+            if (res > 0) {
+                return res;
+            }
+        }
+        return 0;
+    }
+
+    if (smpl->iface == &llama_sampler_grammar_i) {
+        auto * ctx = (llama_sampler_grammar *) smpl->ctx;
+        if (ctx->grammar == nullptr) {
+            return 0;
+        }
+        return llama_grammar_forced_token_run(ctx->grammar, out, max_tokens);
+    }
+
+    return 0;
+}
+
 bool llama_sampler_grammar_forced_token(struct llama_sampler * smpl, llama_token * token_out) {
     if (token_out == nullptr) {
         return false;

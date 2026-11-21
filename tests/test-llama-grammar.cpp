@@ -9,8 +9,97 @@
 #include <cassert>
 #include <stdexcept>
 
+static llama_grammar * build_test_grammar(const char * grammar_str) {
+    llama_grammar * grammar = llama_grammar_init_impl(nullptr, grammar_str, "root", false, nullptr, 0, nullptr, 0);
+    if (grammar == nullptr) {
+        throw std::runtime_error("Failed to initialize llama_grammar");
+    }
+    return grammar;
+}
+
+static void test_forced_char_unique() {
+    llama_grammar * grammar = build_test_grammar(R"(root ::= "a")");
+    uint32_t chr = 0;
+    assert(llama_grammar_forced_char(grammar, chr));
+    assert(chr == 'a');
+    llama_grammar_free_impl(grammar);
+}
+
+static void test_forced_char_after_accept() {
+    llama_grammar * grammar = build_test_grammar(R"(root ::= "ab")");
+    llama_grammar_accept(grammar, 'a');
+    uint32_t chr = 0;
+    assert(llama_grammar_forced_char(grammar, chr));
+    assert(chr == 'b');
+    llama_grammar_free_impl(grammar);
+}
+
+static void test_forced_char_alternates() {
+    llama_grammar * grammar = build_test_grammar(R"(root ::= "a" | "b")");
+    uint32_t chr = 0;
+    assert(!llama_grammar_forced_char(grammar, chr));
+    llama_grammar_free_impl(grammar);
+}
+
+static void test_forced_char_ascii_vs_wide_alternates() {
+    llama_grammar * grammar = build_test_grammar(R"(root ::= "a" | "\u4e2d")");
+    uint32_t chr = 0;
+    assert(!llama_grammar_forced_char(grammar, chr));
+    llama_grammar_free_impl(grammar);
+}
+
+static void test_forced_char_after_accept_ascii_vs_wide_alternates() {
+    llama_grammar * grammar = build_test_grammar(R"(root ::= "x" ("a" | "\u4e2d"))");
+    llama_grammar_accept(grammar, 'x');
+    uint32_t chr = 0;
+    assert(!llama_grammar_forced_char(grammar, chr));
+    llama_grammar_free_impl(grammar);
+}
+
+static void test_forced_char_non_ascii_unique() {
+    llama_grammar * grammar = build_test_grammar(R"(root ::= "\u00e9")");
+    uint32_t chr = 0;
+    assert(llama_grammar_forced_char(grammar, chr));
+    assert(chr == 0xE9);
+    llama_grammar_free_impl(grammar);
+}
+
+static void test_forced_char_range() {
+    llama_grammar * grammar = build_test_grammar(R"(root ::= [a-c])");
+    uint32_t chr = 0;
+    assert(!llama_grammar_forced_char(grammar, chr));
+    llama_grammar_free_impl(grammar);
+}
+
+static void test_forced_char_end_of_sequence() {
+    llama_grammar * grammar = build_test_grammar(R"(root ::= "a")");
+    llama_grammar_accept(grammar, 'a');
+    uint32_t chr = 0;
+    assert(!llama_grammar_forced_char(grammar, chr));
+    llama_grammar_free_impl(grammar);
+}
+
+static void test_forced_char_rule_ref() {
+    llama_grammar * grammar = build_test_grammar(R"(root ::= sub
+sub ::= "z")");
+    uint32_t chr = 0;
+    assert(llama_grammar_forced_char(grammar, chr));
+    assert(chr == 'z');
+    llama_grammar_free_impl(grammar);
+}
+
 int main()
 {
+    test_forced_char_unique();
+    test_forced_char_after_accept();
+    test_forced_char_alternates();
+    test_forced_char_ascii_vs_wide_alternates();
+    test_forced_char_after_accept_ascii_vs_wide_alternates();
+    test_forced_char_non_ascii_unique();
+    test_forced_char_range();
+    test_forced_char_end_of_sequence();
+    test_forced_char_rule_ref();
+
     llama_grammar_parser parsed_grammar;
 
     std::vector<std::pair<std::string, uint32_t>> expected = {
