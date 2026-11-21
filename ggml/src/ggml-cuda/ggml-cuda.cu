@@ -261,6 +261,12 @@ static int ggml_cuda_parse_id(const char * devName) {
 }
 #endif // defined(GGML_USE_HIP)
 
+static bool g_device_has_mma[GGML_CUDA_MAX_DEVICES] = {};
+
+bool ggml_cuda_device_has_mma(const int device) {
+    return g_device_has_mma[device];
+}
+
 static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
 
@@ -478,6 +484,13 @@ static ggml_cuda_device_info ggml_cuda_init() {
     }
     library.reset();
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+    for (int id = 0; id < info.device_count; ++id) {
+        g_device_has_mma[id] = true;
+    }
+    for (const auto & entry : turing_devices_without_mma) {
+        g_device_has_mma[entry.first] = false;
+    }
 
     if (ggml_cuda_highest_compiled_arch(GGML_CUDA_CC_TURING) >= GGML_CUDA_CC_TURING && !turing_devices_without_mma.empty()) {
         GGML_LOG_INFO("The following devices will have suboptimal performance due to a lack of tensor cores:\n");
