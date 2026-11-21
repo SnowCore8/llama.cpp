@@ -479,6 +479,21 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
     ggml_cuda_unroll<5>{}(load);
 }
 
+template <int warp_size, int nwarps, int nbatch_fa>
+static __device__ __forceinline__ void flash_attn_tile_prefetch_next(
+        const half2 * const __restrict__ K, const half2 * const __restrict__ V,
+        const int stride_K2, const int stride_V2, const int k_next, const int k_max) {
+    if (k_next >= k_max) {
+        return;
+    }
+    constexpr int nthreads = nwarps*warp_size;
+    const int n = k_max - k_next < nbatch_fa ? k_max - k_next : nbatch_fa;
+    for (int i = threadIdx.y*warp_size + threadIdx.x; i < n; i += nthreads) {
+        ggml_cuda_prefetch_l2(K + (k_next + i)*stride_K2);
+        ggml_cuda_prefetch_l2(V + (k_next + i)*stride_V2);
+    }
+}
+
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, typename T_vec_dot>
@@ -958,6 +973,7 @@ static __global__ void flash_attn_tile(
         // Branch with out-of-bounds checks.
         int k_VKQ_0 = blockIdx.y*nbatch_fa;
         while (k_VKQ_0 <= k_VKQ_max - nbatch_fa) {
+            flash_attn_tile_prefetch_next<warp_size, nwarps, nbatch_fa>(K_h2, V_h2, stride_K2, stride_V2, k_VKQ_0 + gridDim.y*nbatch_fa, k_VKQ_max);
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
@@ -973,6 +989,7 @@ static __global__ void flash_attn_tile(
     } else {
         // Branch without out-of-bounds checks.
         for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
+            flash_attn_tile_prefetch_next<warp_size, nwarps, nbatch_fa>(K_h2, V_h2, stride_K2, stride_V2, k_VKQ_0 + gridDim.y*nbatch_fa, k_VKQ_max);
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,

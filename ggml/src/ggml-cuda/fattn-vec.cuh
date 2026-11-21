@@ -284,6 +284,11 @@ static __global__ void flash_attn_ext_vec(
             ggml_cuda_prefetch_l2(K + gridDim.y*nthreads*nb11 + i_KV*nb11);
             ggml_cuda_prefetch_l2(V + gridDim.y*nthreads*nb21 + i_KV*nb21);
         }
+        if (k_VKQ_0 + 2*gridDim.y*nthreads < k_VKQ_max) {
+            const int i_KV = threadIdx.y*WARP_SIZE + threadIdx.x;
+            ggml_cuda_prefetch_l2(K + 2*gridDim.y*nthreads*nb11 + i_KV*nb11);
+            ggml_cuda_prefetch_l2(V + 2*gridDim.y*nthreads*nb21 + i_KV*nb21);
+        }
 
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.

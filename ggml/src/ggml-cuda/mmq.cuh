@@ -981,8 +981,13 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
             constexpr int bs       = ggml_cuda_type_traits<type>::bs;
             constexpr int nthreads = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1);
             const int64_t off      = int64_t(offset_x + kb0 + blocks_per_iter)*bs;
-            for (int i = threadIdx.y*warp_size + threadIdx.x; i < tile_x_i_max; i += nthreads) {
+            // fused tiles hold I/2 up rows and I/2 gate rows, prefetch both sources
+            const int i_max = has_fusion ? min(tile_x_i_max, I/2 - 1) : tile_x_i_max;
+            for (int i = threadIdx.y*warp_size + threadIdx.x; i <= i_max; i += nthreads) {
                 ggml_cuda_prefetch_l2(x + int64_t(i)*stride_row_x*bs + off);
+                if constexpr (has_fusion) {
+                    ggml_cuda_prefetch_l2(x_gate + int64_t(i)*stride_row_x*bs + off);
+                }
             }
         }
 
