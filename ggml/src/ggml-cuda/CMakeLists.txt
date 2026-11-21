@@ -132,11 +132,10 @@ if (CUDAToolkit_FOUND)
         set(GGML_CUDA_MMQ_SOURCES "")
         foreach (SRC ${GGML_SOURCES_CUDA})
             get_filename_component(SRC_NAME "${SRC}" NAME)
-            if (SRC_NAME MATCHES "^mmq")
+            if (SRC_NAME MATCHES "^mmq" AND NOT SRC_NAME STREQUAL "mmq-few.cu")
                 list(APPEND GGML_CUDA_MMQ_SOURCES "${SRC}")
             endif()
         endforeach()
-        list(REMOVE_ITEM GGML_SOURCES_CUDA ${GGML_CUDA_MMQ_SOURCES})
     endif()
 
     ggml_add_backend_library(ggml-cuda
@@ -296,7 +295,15 @@ if (CUDAToolkit_FOUND)
             target_compile_definitions(ggml-cuda-mmq PRIVATE ${GGML_CUDA_DEFS})
         endif()
         # keep MMQ enabled even when its compiled arch is below the device arch
-        target_compile_definitions(ggml-cuda-mmq PRIVATE GGML_CUDA_FORCE_MMQ)
+        target_compile_definitions(ggml-cuda-mmq PRIVATE
+            GGML_CUDA_FORCE_MMQ
+            GGML_CUDA_MMQ_DP4A_IMPL
+            ggml_cuda_mul_mat_q=ggml_cuda_mul_mat_q_dp4a
+            ggml_cuda_should_use_mmq=ggml_cuda_should_use_mmq_dp4a
+            ggml_cuda_mmq_fusion_is_efficient=ggml_cuda_mmq_fusion_is_efficient_dp4a
+            mul_mat_q_case=mul_mat_q_case_dp4a
+            mul_mat_q_switch_J=mul_mat_q_switch_J_dp4a
+        )
         if (GGML_CUDA_CCCL_VERSION)
             target_link_libraries(ggml-cuda-mmq PRIVATE CCCL::CCCL)
         endif()

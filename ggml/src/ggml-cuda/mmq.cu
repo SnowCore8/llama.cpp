@@ -5,6 +5,13 @@
 
 #include <cstdint>
 
+bool ggml_cuda_device_has_mma(int device);
+
+#if defined(__GNUC__) && !defined(GGML_CUDA_MMQ_DP4A_IMPL)
+extern void ggml_cuda_mul_mat_q_dp4a(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) __attribute__((weak));
+#endif
+
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
         case GGML_TYPE_Q1_0:
@@ -164,6 +171,12 @@ static int ggml_cuda_mmq_get_J_best(
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
+#if defined(__GNUC__) && !defined(GGML_CUDA_MMQ_DP4A_IMPL)
+    if (ggml_cuda_mul_mat_q_dp4a != nullptr && !ggml_cuda_device_has_mma(ggml_cuda_get_device())) {
+        ggml_cuda_mul_mat_q_dp4a(ctx, src0, src1, ids, dst, fusion);
+        return;
+    }
+#endif
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
