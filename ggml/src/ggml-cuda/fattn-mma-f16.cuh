@@ -23,6 +23,9 @@ struct fattn_mma_config {
         nstages_target(nstages_target), Q_in_reg(Q_in_reg) {}
 };
 
+// Volta 2-stage: use a smaller KV tile so the register-staged pipeline fits without spilling.
+static constexpr int GGML_CUDA_FATTN_MMA_VOLTA_STAGE_NBATCH_FA = 32;
+
 #define GGML_CUDA_FATTN_MMA_CONFIG_CASE(DKQ_, DV_, ncols_, nthreads_, occupancy_, nbatch_fa_, nbatch_K2_, nbatch_V2_, nbatch_combine_, nstages_target_, Q_in_reg_) \
     if (DKQ == (DKQ_) && DV == (DV_) && ncols == (ncols_)) {                                                                                                       \
         static_assert((nthreads_)       % 32 == 0 && (nthreads_)       <= 512, "bad nthreads");                                                                    \
@@ -135,8 +138,8 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
 
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 32, 128, 2,  32, 128, 128,  64, 1, false);
     // 256/256: keep Q in SMEM, Q_in_reg makes the kernel spill at 255 registers per thread.
-    // Small K/V and combine tiles so that the whole tile fits twice in 96 KB of SMEM.
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 64, 128, 2,  32,  64,  64,  64, 2, false);
+    // Full-head K/V tiles so the 2-stage pipeline can stage them; the combine tile stays small.
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 64, 128, 2,  32, 128, 128,  64, 2, false);
 
     // TODO tune specifically for Volta
     return ggml_cuda_fattn_mma_get_config_ampere(DKQ, DV, ncols);
@@ -397,17 +400,19 @@ static constexpr __device__ bool ggml_cuda_fattn_mma_get_swizzled(const int DKQ,
 
 // ------------------------------------------------------------------------------------------------------------------
 
-static __host__ int ggml_cuda_fattn_mma_get_nstages(const int DKQ, const int DV, const int ncols1, const int ncols2, const int cc) {
+static __host__ int ggml_cuda_fattn_mma_get_nstages(const int DKQ, const int DV, const int ncols1, const int ncols2, const int cc, const bool use_sparse) {
     if (ncols2 < 2) {
         return 0;
     }
     const int ncols = ncols1*ncols2;
     if (cp_async_available(cc)) {
-        return ggml_cuda_fattn_mma_get_nstages_target(DKQ, DV, ncols, cc);
+        const int nstages_target = ggml_cuda_fattn_mma_get_nstages_target(DKQ, DV, ncols, cc);
+        // sparse gather is not implemented for multi-stage loading
+        return use_sparse && nstages_target > 1 ? 1 : nstages_target;
     }
     // Volta has no cp.async, its 2-stage pipeline stages the loads in registers. Only use it where the SMEM budget
     // and the tile sizes allow it, otherwise the 2nd stage buffer would halve the occupancy.
-    if (!volta_mma_available(cc) || DKQ != 128 ||
+    if (use_sparse || !volta_mma_available(cc) || (DKQ != 128 && !(DKQ == 256 && ncols == 64)) ||
             ggml_cuda_fattn_mma_get_nstages_target(DKQ, DV, ncols, cc) < 2 ||
             ggml_cuda_fattn_mma_get_nbatch_fa(DKQ, DV, ncols, cc) > 64 ||
             ggml_cuda_fattn_mma_get_nbatch_K2(DKQ, DV, ncols, cc) != GGML_PAD(DKQ, 16)/2 ||
@@ -426,7 +431,7 @@ static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages(
 #elif defined(VOLTA_MMA_AVAILABLE)
     // Volta has no cp.async, the 2-stage pipeline stages the loads in registers instead. Keep the eligibility
     // check in sync with the host side to guarantee the same SMEM layout.
-    if (use_sparse || ncols2 < 2 || DKQ != 128) {
+    if (use_sparse || ncols2 < 2 || (DKQ != 128 && !(DKQ == 256 && ncols1*ncols2 == 64))) {
         return 0;
     }
     const int ncols = ncols1*ncols2;
@@ -679,11 +684,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr int  cols_per_warp   = T_B_KQ::I;
     constexpr int  cols_per_thread = get_cols_per_thread();
     constexpr int  np              = cols_per_warp > ncols ? nwarps : nwarps * cols_per_warp/ncols; // Number of parallel CUDA warps per Q column.
-    constexpr int  nbatch_fa       = ggml_cuda_fattn_mma_get_nbatch_fa(DKQ, DV, ncols);
     constexpr int  nbatch_K2       = ggml_cuda_fattn_mma_get_nbatch_K2(DKQ, DV, ncols);
     constexpr int  nbatch_V2       = ggml_cuda_fattn_mma_get_nbatch_V2(DKQ, DV, ncols);
     constexpr bool Q_in_reg        = ggml_cuda_fattn_mma_get_Q_in_reg (DKQ, DV, ncols);
     constexpr int  nstages         = ggml_cuda_fattn_mma_get_nstages  (DKQ, DV, ncols1, ncols2, use_sparse);
+#ifdef VOLTA_MMA_AVAILABLE
+    constexpr int  nbatch_fa       = nstages > 1 ? GGML_CUDA_FATTN_MMA_VOLTA_STAGE_NBATCH_FA : ggml_cuda_fattn_mma_get_nbatch_fa(DKQ, DV, ncols);
+#else
+    constexpr int  nbatch_fa       = ggml_cuda_fattn_mma_get_nbatch_fa(DKQ, DV, ncols);
+#endif
 
     constexpr int DKQp = GGML_PAD(DKQ, 16);
     constexpr int DVp  = GGML_PAD(DV, 16);
@@ -702,6 +711,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr int stage_chunks_K   = nbatch_fa*(stage_D2_K/stage_h2_per_cpy)/stage_nthreads;
     constexpr int stage_chunks_V   = nbatch_fa*(stage_D2_V/stage_h2_per_cpy)/stage_nthreads;
     constexpr int stage_chunks     = stage_chunks_K > stage_chunks_V ? stage_chunks_K : stage_chunks_V;
+    static_assert(nstages < 2 || stage_chunks_K > 0, "bad K stage size");
+    static_assert(nstages < 2 || stage_chunks_V > 0, "bad V stage size");
+    static_assert(nstages < 2 || stage_D2_K % stage_h2_per_cpy == 0, "bad K stage alignment");
+    static_assert(nstages < 2 || stage_D2_V % stage_h2_per_cpy == 0, "bad V stage alignment");
     static_assert(nstages < 2 || nbatch_fa*(stage_D2_K/stage_h2_per_cpy) % stage_nthreads == 0, "bad loop size");
     static_assert(nstages < 2 || nbatch_fa*(stage_D2_V/stage_h2_per_cpy) % stage_nthreads == 0, "bad loop size");
     uint4 stage[stage_chunks > 0 ? stage_chunks : 1];
@@ -1418,12 +1431,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     constexpr int  cols_per_warp   = T_B_KQ::I;
     constexpr int  cols_per_thread = get_cols_per_thread();
     constexpr int  np              = cols_per_warp > ncols ? nwarps : nwarps * cols_per_warp/ncols; // Number of parallel CUDA warps per Q column.
-    constexpr int  nbatch_fa       = ggml_cuda_fattn_mma_get_nbatch_fa     (DKQ, DV, ncols);
     constexpr int  nbatch_K2       = ggml_cuda_fattn_mma_get_nbatch_K2     (DKQ, DV, ncols);
     constexpr int  nbatch_V2       = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols);
     constexpr int  nbatch_combine  = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols);
     constexpr bool Q_in_reg        = ggml_cuda_fattn_mma_get_Q_in_reg      (DKQ, DV, ncols);
     constexpr int  nstages         = ggml_cuda_fattn_mma_get_nstages       (DKQ, DV, ncols1, ncols2, use_sparse);
+#ifdef VOLTA_MMA_AVAILABLE
+    constexpr int  nbatch_fa       = nstages > 1 ? GGML_CUDA_FATTN_MMA_VOLTA_STAGE_NBATCH_FA : ggml_cuda_fattn_mma_get_nbatch_fa(DKQ, DV, ncols);
+#else
+    constexpr int  nbatch_fa       = ggml_cuda_fattn_mma_get_nbatch_fa(DKQ, DV, ncols);
+#endif
 
     constexpr int DKQp = GGML_PAD(DKQ, 16);
     constexpr int DVp  = GGML_PAD(DV, 16);
@@ -2146,7 +2163,12 @@ static __global__ void flash_attn_ext_f16(
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int ncols     = ncols1 * ncols2;
+    constexpr int nstages   = ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, use_sparse);
+#ifdef VOLTA_MMA_AVAILABLE
+    constexpr int nbatch_fa = nstages > 1 ? GGML_CUDA_FATTN_MMA_VOLTA_STAGE_NBATCH_FA : ggml_cuda_fattn_mma_get_nbatch_fa(DKQ, DV, ncols);
+#else
     constexpr int nbatch_fa = ggml_cuda_fattn_mma_get_nbatch_fa(DKQ, DV, ncols);
+#endif
     constexpr int nthreads  = ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols);
     constexpr int nwarps    = nthreads / warp_size;
 
@@ -2181,7 +2203,7 @@ static __global__ void flash_attn_ext_f16(
 
     // Rotate the K/V block order: kbc uses K/V block (kbc - kbc_tile) % iter_k instead of kbc % iter_k, kbc_tile is the start of the CUDA block that started the tile.
     // Then concurrent CUDA blocks use the same K/V blocks and can share them in L2. Only with multi-stage loading, else they all wait for the same K/V data.
-    constexpr bool rotate = ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, use_sparse) > 1;
+    constexpr bool rotate = nstages > 1;
     const int kbc0     = kbc;
     int       kbc_tile = kbc;
     if (rotate && kb0_start != 0) {
@@ -2303,14 +2325,32 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     const int cc = ggml_cuda_info().devices[id].cc;
 
     constexpr int ncols = ncols1 * ncols2;
+    GGML_ASSERT(!volta_mma_available(cc) || ncols >= 32);
 
     const int  nthreads       = ggml_cuda_fattn_mma_get_nthreads      (DKQ, DV, ncols, cc);
-    const int  nbatch_fa      = ggml_cuda_fattn_mma_get_nbatch_fa     (DKQ, DV, ncols, cc);
+    int        nbatch_fa      = ggml_cuda_fattn_mma_get_nbatch_fa     (DKQ, DV, ncols, cc);
     const int  nbatch_K2      = ggml_cuda_fattn_mma_get_nbatch_K2     (DKQ, DV, ncols, cc);
     const int  nbatch_V2      = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols, cc);
     const int  nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols, cc);
     const bool Q_in_reg       = ggml_cuda_fattn_mma_get_Q_in_reg      (DKQ, DV, ncols, cc);
-    const int  nstages        = ggml_cuda_fattn_mma_get_nstages       (DKQ, DV, ncols1, ncols2, cc);
+
+    float logit_softcap;
+    memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+
+    bool use_sparse = false;
+#if !defined(GGML_USE_MUSA)
+    if (logit_softcap == 0.0f) {
+        if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, ncols1, ncols2)) {
+            use_sparse = ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, ncols2);
+        }
+    }
+#endif // !defined(GGML_USE_MUSA)
+
+    const int  nstages        = ggml_cuda_fattn_mma_get_nstages       (DKQ, DV, ncols1, ncols2, cc, use_sparse);
+
+    if (volta_mma_available(cc) && nstages > 1) {
+        nbatch_fa = GGML_CUDA_FATTN_MMA_VOLTA_STAGE_NBATCH_FA;
+    }
 
     const int cols_per_warp = std::min(ncols, get_cols_per_warp(cc));
     const int warp_size_host = ggml_cuda_info().devices[ctx.device].warp_size;
@@ -2335,24 +2375,19 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
         std::max(nbytes_shared_Q,  nbytes_shared_KV + nbytes_shared_mask) :
                  nbytes_shared_Q + nbytes_shared_KV + nbytes_shared_mask);
 
-    float logit_softcap;
-    memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
-
 #if defined(GGML_USE_HIP)
     using fattn_kernel_ptr_t = const void*;
 #else
     using fattn_kernel_ptr_t = fattn_kernel_t;
 #endif // defined(GGML_USE_HIP)
     fattn_kernel_t fattn_kernel;
-    bool use_sparse = false;
     if (logit_softcap == 0.0f) {
         constexpr bool use_logit_softcap = false;
 #if !defined(GGML_USE_MUSA)
         if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, ncols1, ncols2)) {
-            if (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, ncols2)) {
+            if (use_sparse) {
                 constexpr bool use_sparse_kernel = true;
                 fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel>;
-                use_sparse = true;
 
                 static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
                 if (!shared_memory_limit_raised[id]) {
