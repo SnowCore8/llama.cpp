@@ -128,6 +128,17 @@ if (CUDAToolkit_FOUND)
     ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
+    if (GGML_CUDA_MMQ_ARCH)
+        set(GGML_CUDA_MMQ_SOURCES "")
+        foreach (SRC ${GGML_SOURCES_CUDA})
+            get_filename_component(SRC_NAME "${SRC}" NAME)
+            if (SRC_NAME MATCHES "^mmq")
+                list(APPEND GGML_CUDA_MMQ_SOURCES "${SRC}")
+            endif()
+        endforeach()
+        list(REMOVE_ITEM GGML_SOURCES_CUDA ${GGML_CUDA_MMQ_SOURCES})
+    endif()
+
     ggml_add_backend_library(ggml-cuda
                              ${GGML_HEADERS_CUDA}
                              ${GGML_SOURCES_CUDA}
@@ -266,6 +277,32 @@ if (CUDAToolkit_FOUND)
     endif()
 
     target_compile_options(ggml-cuda PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${CUDA_FLAGS}>")
+
+    if (GGML_CUDA_MMQ_ARCH)
+        if (NOT GGML_CUDA_MMQ_SOURCES)
+            message(FATAL_ERROR "GGML_CUDA_MMQ_ARCH is set but no MMQ sources were found")
+        endif()
+
+        add_library(ggml-cuda-mmq OBJECT ${GGML_CUDA_MMQ_SOURCES})
+        set_target_properties(ggml-cuda-mmq PROPERTIES
+            CUDA_ARCHITECTURES "${GGML_CUDA_MMQ_ARCH}"
+            POSITION_INDEPENDENT_CODE ON
+        )
+        target_link_libraries(ggml-cuda-mmq PRIVATE ggml-base)
+        get_target_property(GGML_CUDA_INC ggml-cuda INCLUDE_DIRECTORIES)
+        target_include_directories(ggml-cuda-mmq PRIVATE ${GGML_CUDA_INC})
+        get_target_property(GGML_CUDA_DEFS ggml-cuda COMPILE_DEFINITIONS)
+        if (GGML_CUDA_DEFS)
+            target_compile_definitions(ggml-cuda-mmq PRIVATE ${GGML_CUDA_DEFS})
+        endif()
+        # keep MMQ enabled even when its compiled arch is below the device arch
+        target_compile_definitions(ggml-cuda-mmq PRIVATE GGML_CUDA_FORCE_MMQ)
+        if (GGML_CUDA_CCCL_VERSION)
+            target_link_libraries(ggml-cuda-mmq PRIVATE CCCL::CCCL)
+        endif()
+        target_compile_options(ggml-cuda-mmq PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${CUDA_FLAGS}>")
+        target_sources(ggml-cuda PRIVATE $<TARGET_OBJECTS:ggml-cuda-mmq>)
+    endif()
 else()
     message(FATAL_ERROR "CUDA Toolkit not found")
 endif()
