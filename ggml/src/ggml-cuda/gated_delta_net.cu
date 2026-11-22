@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-constexpr int gdn_cols_per_warp = 4;
+constexpr int gdn_cols_per_warp = 2;
 
 template <int S_v, bool KDA, bool keep_rs_t, int cols_per_warp = gdn_cols_per_warp>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
