@@ -2,12 +2,15 @@
 #include "fattn-common.cuh"
 
 static int ggml_cuda_fattn_vec_get_nthreads_host(const int cc) {
-    return 128;
-    GGML_UNUSED(cc);
+    return cc == GGML_CUDA_CC_VOLTA ? 256 : 128;
 }
 
 static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    return 256;
+#else
     return 128;
+#endif
 }
 
 // Currently llvm with the amdgcn target does not support unrolling loops
