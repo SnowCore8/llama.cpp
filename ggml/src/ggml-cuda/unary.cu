@@ -761,6 +761,48 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
     }
 }
 
+/* fused add + softplus + mul */
+
+static __global__ void add_softplus_mul_f32_kernel(
+        const float * __restrict__ x, const float * __restrict__ bias, const float * __restrict__ weight,
+        float * __restrict__ dst, const int64_t k, const int64_t n, const int64_t x_stride, const int64_t dst_stride) {
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    const int64_t row = i / n;
+    const int64_t col = i % n;
+    dst[row*dst_stride + col] = weight[col] * op_softplus(x[row*x_stride + col] + bias[col]);
+}
+
+void ggml_cuda_op_add_softplus_mul(ggml_backend_cuda_context & ctx, ggml_tensor * add_node, ggml_tensor * unary_node, ggml_tensor * mul_node) {
+    const ggml_tensor * x      = add_node->src[0];
+    const ggml_tensor * bias   = add_node->src[1];
+    const ggml_tensor * weight = mul_node->src[0] == unary_node ? mul_node->src[1] : mul_node->src[0];
+
+    if (ggml_is_vector(x)) {
+        std::swap(x, bias);
+    }
+
+    GGML_ASSERT(ggml_get_unary_op(unary_node) == GGML_UNARY_OP_SOFTPLUS);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && bias->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->nb[0] == sizeof(float) && ggml_is_vector(bias) && ggml_is_vector(weight));
+    GGML_ASSERT(ggml_are_same_shape(x, mul_node));
+    GGML_ASSERT(x->nb[2] == x->nb[1]*x->ne[1] && x->nb[3] == x->nb[2]*x->ne[2]);
+    GGML_ASSERT(mul_node->nb[2] == mul_node->nb[1]*mul_node->ne[1] && mul_node->nb[3] == mul_node->nb[2]*mul_node->ne[2]);
+
+    const int64_t k          = ggml_nelements(mul_node);
+    const int64_t n          = x->ne[0];
+    const int64_t x_stride   = x->nb[1] / sizeof(float);
+    const int64_t dst_stride = mul_node->nb[1] / sizeof(float);
+
+    const int64_t nthreads = 256;
+    const int64_t nblocks  = (k + nthreads - 1) / nthreads;
+    add_softplus_mul_f32_kernel<<<nblocks, nthreads, 0, ctx.stream()>>>(
+        (const float *) x->data, (const float *) bias->data, (const float *) weight->data,
+        (float *) mul_node->data, k, n, x_stride, dst_stride);
+}
+
 /* fused relu + sqr */
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {

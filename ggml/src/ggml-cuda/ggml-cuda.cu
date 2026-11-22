@@ -61,6 +61,8 @@
 #include "ggml-cuda/tsembd.cuh"
 #include "ggml-cuda/topk-moe.cuh"
 #include "ggml-cuda/unary.cuh"
+
+void ggml_cuda_op_add_softplus_mul(ggml_backend_cuda_context & ctx, ggml_tensor * add_node, ggml_tensor * unary_node, ggml_tensor * mul_node);
 #include "ggml-cuda/upscale.cuh"
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
@@ -4274,6 +4276,33 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return false;
     }
 
+    std::initializer_list<enum ggml_op> add_softplus_mul_ops = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
+
+    if (is_equal(add_softplus_mul_ops, ops)) {
+        const ggml_tensor * add    = cgraph->nodes[node_idx];
+        const ggml_tensor * unary  = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * mul    = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * x      = add->src[0];
+        const ggml_tensor * bias   = add->src[1];
+        const ggml_tensor * weight = mul->src[0] == unary ? mul->src[1] : mul->src[0];
+
+        if (ggml_is_vector(x)) {
+            std::swap(x, bias);
+        }
+
+        if (ggml_get_unary_op(unary) != GGML_UNARY_OP_SOFTPLUS ||
+            x->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 || weight->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+            x->nb[0] != sizeof(float) || !ggml_is_vector(bias) || !ggml_is_vector(weight) ||
+            !ggml_are_same_shape(x, mul) || bias->ne[0] != x->ne[0] || weight->ne[0] != x->ne[0] ||
+            x->nb[2] != x->nb[1]*x->ne[1] || x->nb[3] != x->nb[2]*x->ne[2] ||
+            mul->nb[2] != mul->nb[1]*mul->ne[1] || mul->nb[3] != mul->nb[2]*mul->ne[2]) {
+            return false;
+        }
+
+        int out_nodes[] = { node_idx + 2 };
+        return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, 3, out_nodes, 1);
+    }
+
     if ((ops.size() == 2 || ops.size() == 3) && ops.begin()[0] == GGML_OP_NORM && ops.begin()[1] == GGML_OP_MUL) {
         const ggml_tensor * norm   = cgraph->nodes[node_idx];
         const ggml_tensor * mul    = cgraph->nodes[node_idx + 1];
@@ -5294,6 +5323,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
         ggml_cuda_op_ssm_conv(*cuda_ctx, node, /*bias_add_node=*/ nullptr, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
+        ggml_cuda_op_add_softplus_mul(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+        return 2;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
