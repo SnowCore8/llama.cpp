@@ -290,7 +290,8 @@ bool server_http_context::init_listener(const common_params & params) {
                     {"error", {
                         {"message", "File Not Found"},
                         {"type", "not_found_error"},
-                        {"code", 404}
+                        {"param", nullptr},
+                        {"code", "not_found"}
                     }}
                 }),
                 "application/json; charset=utf-8"
@@ -380,7 +381,8 @@ bool server_http_context::init_listener(const common_params & params) {
                 {"error", {
                     {"message", "Invalid API Key"},
                     {"type", "authentication_error"},
-                    {"code", 401}
+                    {"param", nullptr},
+                    {"code", "invalid_api_key"}
                 }}
             }),
             "application/json; charset=utf-8"
@@ -404,7 +406,8 @@ bool server_http_context::init_listener(const common_params & params) {
                     {"error", {
                         {"message", "Loading model"},
                         {"type", "unavailable_error"},
-                        {"code", 503}
+                        {"param", nullptr},
+                        {"code", "server_unavailable"}
                     }}
                 }),
                 "application/json; charset=utf-8"
@@ -427,7 +430,8 @@ bool server_http_context::init_listener(const common_params & params) {
                     {"error", {
                         {"message", "Browser requests must go through the router"},
                         {"type", "permission_error"},
-                        {"code", 403}
+                        {"param", nullptr},
+                        {"code", "forbidden"}
                     }}
                 }),
                 "application/json; charset=utf-8"
@@ -460,7 +464,8 @@ bool server_http_context::init_listener(const common_params & params) {
                     {"error", {
                         {"message", "Cross-origin request not allowed (see --cors-origins)"},
                         {"type", "permission_error"},
-                        {"code", 403}
+                        {"param", nullptr},
+                        {"code", "forbidden"}
                     }}
                 }),
                 "application/json; charset=utf-8"

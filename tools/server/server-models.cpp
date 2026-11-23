@@ -1981,8 +1981,10 @@ static void res_ok(std::unique_ptr<server_http_res> & res, const json & response
 }
 
 static void res_err(std::unique_ptr<server_http_res> & res, const json & error_data) {
-    res->status = json_value(error_data, "code", 500);
-    res->data = safe_json_to_str({{ "error", error_data }});
+    res->status = json_value(error_data, "http_status", json_value(error_data, "code", 500));
+    json body = error_data;
+    body.erase("http_status");
+    res->data = safe_json_to_str({{ "error", body }});
 }
 
 static bool router_validate_model(std::string & name, server_models & models, bool models_autoload, std::unique_ptr<server_http_res> & res) {

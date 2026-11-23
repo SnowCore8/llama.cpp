@@ -90,7 +90,8 @@ static server_http_context::handler_t ex_wrapper(server_http_context::handler_t 
         res->status = 500;
         try {
             json error_data = format_error_response(message, error);
-            res->status = json_value(error_data, "code", 500);
+            res->status = json_value(error_data, "http_status", 500);
+            error_data.erase("http_status");
             res->data = safe_json_to_str({{ "error", error_data }});
             SRV_WRN("got exception: %s\n", res->data.c_str());
         } catch (const std::exception & e) {
@@ -307,6 +308,8 @@ static bool server_setup_features(
             {"error", {
                 {"message", "this feature is disabled"},
                 {"type", "feature_disabled"},
+                {"param", nullptr},
+                {"code", "feature_disabled"},
             }}
         });
         return res;

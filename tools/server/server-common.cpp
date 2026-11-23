@@ -158,9 +158,11 @@ json format_error_response(const std::string & message, const enum error_type ty
     int status;
     error_type_info(type, type_str, status);
     return json {
-        {"code", status},
+        {"http_status", status},
         {"message", message},
         {"type", type_str},
+        {"param", nullptr},
+        {"code", nullptr},
     };
 }
 

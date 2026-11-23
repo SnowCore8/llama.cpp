@@ -445,7 +445,8 @@ std::shared_ptr<stream_pipe_consumer> stream_pipe_consumer::create(stream_sessio
 static server_http_res_ptr make_error_response(int status, const std::string & message, error_type type) {
     auto res = std::make_unique<server_http_res>();
     json err = format_error_response(message, type);
-    res->status = json_value(err, "code", status);
+    res->status = json_value(err, "http_status", status);
+    err.erase("http_status");
     res->content_type = "application/json; charset=utf-8";
     res->data = safe_json_to_str({{"error", err}});
     return res;

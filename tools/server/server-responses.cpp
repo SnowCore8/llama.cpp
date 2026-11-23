@@ -1181,10 +1181,14 @@ json server_responses_context::make_response(
         const json & error,
         const json & incomplete_details) const {
     const std::string response_model = req.model.empty() ? model_name : req.model;
+    json response_text = req.text.is_object() ? req.text : json::object();
+    if (!response_text.contains("format")) {
+        response_text["format"] = json {{"type", "text"}};
+    }
     json response = {
         {"id",                 id},
         {"object",             "response"},
-        {"created_at",         (double) created_at},
+        {"created_at",         created_at},
         {"status",             status},
         {"background",         req.background},
         {"error",              error},
@@ -1199,7 +1203,7 @@ json server_responses_context::make_response(
         {"reasoning",          req.reasoning},
         {"store",              req.store},
         {"temperature",        req.temperature >= 0.0 ? json(req.temperature) : json(1.0)},
-        {"text",               req.text},
+        {"text",               response_text},
         {"tool_choice",        req.tool_choice},
         {"tools",              req.tools},
         {"top_p",              req.top_p >= 0.0 ? json(req.top_p) : json(1.0)},
@@ -1211,7 +1215,7 @@ json server_responses_context::make_response(
         {"service_tier",       req.service_tier.empty() ? json(nullptr) : json(req.service_tier)},
     };
     if (status == "completed") {
-        response["completed_at"] = (double) std::time(0);
+        response["completed_at"] = (int64_t) std::time(0);
     }
     return response;
 }
