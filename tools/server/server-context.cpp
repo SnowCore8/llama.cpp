@@ -3855,6 +3855,15 @@ private:
         // start populating the batch for this iteration
         batch.clear();
 
+        // MTP verification does not batch well beyond two active streams; fall back to
+        // plain decoding so every stream keeps a fair share instead of collapsing to ~30 t/s
+        int n_active_completion = 0;
+        iterate(slots, [&](server_slot & slot) {
+            if (slot.is_processing() && slot.task && slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+                n_active_completion++;
+            }
+        });
+
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
 
@@ -3886,7 +3895,12 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                const int n_draft_max = n_active_completion > 2 ? 0 : slot.get_n_draft_max();
+
+                if (n_draft_max <= 0) {
+                    slot.spec_draft.clear();
+                    slot.spec_draft_q.clear();
+                }
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -3997,6 +4011,12 @@ private:
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
 
+        // when decode work is present, feed prompts in small slices so decode slots
+        // get a step every few tens of milliseconds instead of once per prompt chunk
+        const int32_t n_batch_prompt = generating.empty()
+            ? n_batch
+            : std::min<int32_t>(n_batch, (int32_t) batch.size() + 32);
+
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
@@ -4005,7 +4025,7 @@ private:
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+                if (!add_ok || batch.size() >= n_batch_prompt) {
                     return; // batch is full, skip remaining slots
                 }
 
@@ -4462,7 +4482,7 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_prompt) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
