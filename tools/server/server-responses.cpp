@@ -606,6 +606,94 @@ void server_responses_resolve_input(server_responses_request & req, server_respo
     req.effective_input = std::move(items);
 }
 
+static json responses_input_image_part(const json & part, server_files_store * files_store) {
+    std::string url = part.value("image_url", part.value("url", std::string()));
+    if (url.empty()) {
+        const std::string file_id = part.value("file_id", std::string());
+        if (!file_id.empty()) {
+            if (files_store == nullptr) {
+                throw std::invalid_argument("file_id is not available on this server");
+            }
+            server_file file;
+            raw_buffer data;
+            if (!files_store->get(file_id, file) || !files_store->content(file_id, data)) {
+                throw std::invalid_argument("file not found: " + file_id);
+            }
+            const std::string content_type = file.content_type.empty() ? "application/octet-stream" : file.content_type;
+            const std::string raw(reinterpret_cast<const char *>(data.data()), data.size());
+            url = "data:" + content_type + ";base64," + base64::encode(raw);
+        }
+    }
+    if (url.empty()) {
+        throw std::invalid_argument("input_image requires 'image_url' or 'file_id'");
+    }
+    return json {
+        {"type", "image_url"},
+        {"image_url", json { {"url", url} }},
+    };
+}
+
+static json responses_input_file_part(const json & part, const server_chat_params & opt, server_files_store * files_store) {
+    const std::string file_data = part.value("file_data", std::string());
+    const std::string file_id   = part.value("file_id", std::string());
+    const std::string file_url  = part.value("file_url", std::string());
+    std::string decoded;
+    if (!file_id.empty()) {
+        if (files_store == nullptr) {
+            throw std::invalid_argument("file_id is not available on this server");
+        }
+        server_file file;
+        raw_buffer content;
+        if (!files_store->get(file_id, file) || !files_store->content(file_id, content)) {
+            throw std::invalid_argument("file not found: " + file_id);
+        }
+        decoded.assign(content.begin(), content.end());
+    } else if (!file_url.empty()) {
+        if (file_url.rfind("data:", 0) == 0) {
+            decoded = decode_data_uri(file_url);
+        } else {
+            std::vector<raw_buffer> fetched;
+            handle_media(fetched, file_url, opt.media_path, opt.media_allow_private_urls);
+            if (fetched.size() != 1) {
+                throw std::invalid_argument("input_file 'file_url' must resolve to one file");
+            }
+            decoded.assign(fetched[0].begin(), fetched[0].end());
+        }
+    } else if (!file_data.empty()) {
+        try {
+            if (file_data.rfind("data:", 0) == 0) {
+                const size_t comma = file_data.find(',');
+                if (comma == std::string::npos) {
+                    throw std::invalid_argument("invalid input_file data URI");
+                }
+                const std::string header = file_data.substr(0, comma);
+                const std::string payload = file_data.substr(comma + 1);
+                decoded = header.find("base64") != std::string::npos ? base64::decode(payload) : payload;
+            } else {
+                decoded = base64::decode(file_data);
+            }
+        } catch (const std::exception &) {
+            throw std::invalid_argument("input_file data is not valid base64");
+        }
+    } else {
+        throw std::invalid_argument("input_file requires 'file_data' or 'file_id'");
+    }
+    bool is_text = true;
+    for (const unsigned char c : decoded) {
+        if (c == 0 || (c < 9) || (c > 13 && c < 32)) {
+            is_text = false;
+            break;
+        }
+    }
+    if (!is_text) {
+        throw std::invalid_argument("only text input_file content is supported");
+    }
+    return json {
+        {"type", "text"},
+        {"text", decoded},
+    };
+}
+
 json server_responses_build_params(
         const llama_vocab * vocab,
         const server_chat_params & opt,
@@ -650,30 +738,7 @@ json server_responses_build_params(
                             {"text", part.value("text", std::string())},
                         });
                     } else if (part_type == "input_image") {
-                        std::string url = part.value("image_url", part.value("url", std::string()));
-                        if (url.empty()) {
-                            const std::string file_id = part.value("file_id", std::string());
-                            if (!file_id.empty()) {
-                                if (files_store == nullptr) {
-                                    throw std::invalid_argument("file_id is not available on this server");
-                                }
-                                server_file file;
-                                raw_buffer data;
-                                if (!files_store->get(file_id, file) || !files_store->content(file_id, data)) {
-                                    throw std::invalid_argument("file not found: " + file_id);
-                                }
-                                const std::string content_type = file.content_type.empty() ? "application/octet-stream" : file.content_type;
-                                const std::string raw(reinterpret_cast<const char *>(data.data()), data.size());
-                                url = "data:" + content_type + ";base64," + base64::encode(raw);
-                            }
-                        }
-                        if (url.empty()) {
-                            throw std::invalid_argument("input_image requires 'image_url' or 'file_id'");
-                        }
-                        parts.push_back(json {
-                            {"type", "image_url"},
-                            {"image_url", json { {"url", url} }},
-                        });
+                        parts.push_back(responses_input_image_part(part, files_store));
                     } else if (part_type == "refusal") {
                         parts.push_back(json {
                             {"type", "text"},
@@ -689,64 +754,7 @@ json server_responses_build_params(
                             {"input_audio", audio},
                         });
                     } else if (part_type == "input_file") {
-                        const std::string file_data = part.value("file_data", std::string());
-                        const std::string file_id   = part.value("file_id", std::string());
-                        const std::string file_url  = part.value("file_url", std::string());
-                        std::string decoded;
-                        if (!file_id.empty()) {
-                            if (files_store == nullptr) {
-                                throw std::invalid_argument("file_id is not available on this server");
-                            }
-                            server_file file;
-                            raw_buffer content;
-                            if (!files_store->get(file_id, file) || !files_store->content(file_id, content)) {
-                                throw std::invalid_argument("file not found: " + file_id);
-                            }
-                            decoded.assign(content.begin(), content.end());
-                        } else if (!file_url.empty()) {
-                            if (file_url.rfind("data:", 0) == 0) {
-                                decoded = decode_data_uri(file_url);
-                            } else {
-                                std::vector<raw_buffer> fetched;
-                                handle_media(fetched, file_url, opt.media_path, opt.media_allow_private_urls);
-                                if (fetched.size() != 1) {
-                                    throw std::invalid_argument("input_file 'file_url' must resolve to one file");
-                                }
-                                decoded.assign(fetched[0].begin(), fetched[0].end());
-                            }
-                        } else if (!file_data.empty()) {
-                            try {
-                                if (file_data.rfind("data:", 0) == 0) {
-                                    const size_t comma = file_data.find(',');
-                                    if (comma == std::string::npos) {
-                                        throw std::invalid_argument("invalid input_file data URI");
-                                    }
-                                    const std::string header = file_data.substr(0, comma);
-                                    const std::string payload = file_data.substr(comma + 1);
-                                    decoded = header.find("base64") != std::string::npos ? base64::decode(payload) : payload;
-                                } else {
-                                    decoded = base64::decode(file_data);
-                                }
-                            } catch (const std::exception &) {
-                                throw std::invalid_argument("input_file data is not valid base64");
-                            }
-                        } else {
-                            throw std::invalid_argument("input_file requires 'file_data' or 'file_id'");
-                        }
-                        bool is_text = true;
-                        for (const unsigned char c : decoded) {
-                            if (c == 0 || (c < 9) || (c > 13 && c < 32)) {
-                                is_text = false;
-                                break;
-                            }
-                        }
-                        if (!is_text) {
-                            throw std::invalid_argument("only text input_file content is supported");
-                        }
-                        parts.push_back(json {
-                            {"type", "text"},
-                            {"text", decoded},
-                        });
+                        parts.push_back(responses_input_file_part(part, opt, files_store));
                     } else {
                         throw std::invalid_argument("unsupported content part type: " + part_type);
                     }
@@ -820,13 +828,23 @@ json server_responses_build_params(
                         continue;
                     }
                     const std::string part_type = part.value("type", std::string());
-                    if (part_type == "input_text" || part_type == "output_text" || part_type == "text") {
-                        parts.push_back(json {{"type", "text"}, {"text", part.value("text", std::string())}});
-                    } else if (part_type == "input_image") {
-                        const std::string url = part.value("image_url", part.value("url", std::string()));
-                        if (!url.empty()) {
-                            parts.push_back(json {{"type", "image_url"}, {"image_url", {{"url", url}}}});
+                    try {
+                        if (part_type == "input_text" || part_type == "output_text" || part_type == "text") {
+                            parts.push_back(json {{"type", "text"}, {"text", part.value("text", std::string())}});
+                        } else if (part_type == "input_image") {
+                            parts.push_back(responses_input_image_part(part, files_store));
+                        } else if (part_type == "input_file") {
+                            parts.push_back(responses_input_file_part(part, opt, files_store));
+                        } else if (part_type == "refusal") {
+                            parts.push_back(json {{"type", "text"}, {"text", part.value("refusal", std::string())}});
+                        } else if (part_type == "input_audio") {
+                            const json audio = part.value("input_audio", json::object());
+                            if (!audio.empty()) {
+                                parts.push_back(json {{"type", "input_audio"}, {"input_audio", audio}});
+                            }
                         }
+                    } catch (const std::exception &) {
+                        continue;
                     }
                 }
                 if (parts.empty()) {
@@ -944,6 +962,29 @@ json server_responses_build_params(
         chat_messages.push_back(std::move(message));
     };
 
+    // a reasoning item only becomes part of an assistant turn when a message or tool call
+    // follows it; otherwise it would leak into the next turn or be dropped
+    auto flush_pending_reasoning = [&]() {
+        if (pending_reasoning.empty()) {
+            return;
+        }
+        if (!chat_messages.empty() && chat_messages.back().value("role", std::string()) == "assistant") {
+            json & prev = chat_messages.back();
+            if (prev.contains("reasoning_content") && prev["reasoning_content"].is_string()) {
+                prev["reasoning_content"] = prev["reasoning_content"].get<std::string>() + "\n\n" + pending_reasoning;
+            } else {
+                prev["reasoning_content"] = pending_reasoning;
+            }
+        } else {
+            add_chat_message(json {
+                {"role", "assistant"},
+                {"content", ""},
+                {"reasoning_content", pending_reasoning},
+            });
+        }
+        pending_reasoning.clear();
+    };
+
     if (!req.instructions.is_null()) {
         if (req.instructions.is_string()) {
             add_chat_message(json {
@@ -962,12 +1003,23 @@ json server_responses_build_params(
         }
     }
 
+    flush_pending_reasoning();
     for (const auto & item : req.effective_input) {
+        const std::string item_type = item.is_object() ? item.value("type", std::string()) : std::string();
+        const bool is_reasoning = item_type == "reasoning";
+        const bool is_assistant_item =
+            (item_type.empty() || item_type == "message")
+                ? item.value("role", std::string("user")) == "assistant"
+                : (item_type == "function_call" || item_type == "custom_tool_call");
+        if (!is_reasoning && !is_assistant_item) {
+            flush_pending_reasoning();
+        }
         json message = convert_item(item);
         if (!message.is_null()) {
             add_chat_message(std::move(message));
         }
     }
+    flush_pending_reasoning();
 
     std::string verbosity;
     if (req.text.is_object()) {

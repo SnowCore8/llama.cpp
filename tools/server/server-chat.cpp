@@ -156,6 +156,63 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
                     }
                 } else if (type == "thinking") {
                     reasoning_content += json_value(block, "thinking", std::string());
+                } else if (type == "redacted_thinking") {
+                    LOG_WRN("%s", "anthropic redacted_thinking block dropped (content is encrypted)\n");
+                } else if (type == "search_result") {
+                    std::string text = json_value(block, "title", std::string());
+                    const json content = json_value(block, "content", json());
+                    auto append_text = [&text](const std::string & part) {
+                        if (part.empty()) {
+                            return;
+                        }
+                        if (!text.empty()) {
+                            text += "\n\n";
+                        }
+                        text += part;
+                    };
+                    if (content.is_array()) {
+                        for (const auto & c : content) {
+                            if (json_value(c, "type", std::string()) == "text") {
+                                append_text(json_value(c, "text", std::string()));
+                            }
+                        }
+                    } else if (content.is_string()) {
+                        append_text(content.get<std::string>());
+                    }
+                    if (!text.empty()) {
+                        json text_part = {{"type", "text"}, {"text", text}};
+                        if (is_user_role) {
+                            pending_user_parts.push_back(text_part);
+                        } else {
+                            converted_content.push_back(text_part);
+                        }
+                    }
+                } else if (type == "document") {
+                    const json source = json_value(block, "source", json::object());
+                    const std::string source_type = json_value(source, "type", std::string());
+                    std::string text;
+                    if (source_type == "text") {
+                        text = json_value(source, "data", std::string());
+                    } else if (source_type == "content") {
+                        for (const auto & c : json_value(source, "content", json::array())) {
+                            if (json_value(c, "type", std::string()) == "text") {
+                                if (!text.empty()) {
+                                    text += "\n\n";
+                                }
+                                text += json_value(c, "text", std::string());
+                            }
+                        }
+                    }
+                    if (!text.empty()) {
+                        json text_part = {{"type", "text"}, {"text", text}};
+                        if (is_user_role) {
+                            pending_user_parts.push_back(text_part);
+                        } else {
+                            converted_content.push_back(text_part);
+                        }
+                    } else {
+                        LOG_WRN("anthropic document source type '%s' dropped\n", source_type.c_str());
+                    }
                 } else if (type == "image") {
                     json source = json_value(block, "source", json::object());
                     std::string source_type = json_value(source, "type", std::string());
@@ -190,6 +247,8 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
                         } else {
                             converted_content.push_back(image_part);
                         }
+                    } else {
+                        LOG_WRN("anthropic image source type '%s' dropped\n", source_type.c_str());
                     }
                 } else if (type == "tool_use") {
                     tool_calls.push_back({
@@ -353,6 +412,9 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
                     {"type", "function"},
                     {"function", {{"name", json_value(tc, "name", std::string())}}},
                 };
+            }
+            if (json_value(tc, "disable_parallel_tool_use", false)) {
+                oai_body["parallel_tool_calls"] = false;
             }
         }
     }
