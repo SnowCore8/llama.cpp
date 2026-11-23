@@ -362,6 +362,28 @@ server_chat_completions_request server_chat_completions_parse_request(const json
     validate_enum(body, "reasoning_effort", {"none", "minimal", "low", "medium", "high", "max"});
     validate_enum(body, "verbosity", {"low", "medium", "high"});
 
+    if (body.contains("logprobs") && !body.at("logprobs").is_null() && !body.at("logprobs").is_boolean()) {
+        throw std::invalid_argument("'logprobs' must be a boolean");
+    }
+    if (body.contains("stream_options") && !body.at("stream_options").is_null()) {
+        const json & stream_options = body.at("stream_options");
+        if (!stream_options.is_object()) {
+            throw std::invalid_argument("'stream_options' must be an object");
+        }
+        if (!body.value("stream", false)) {
+            throw std::invalid_argument("'stream_options' requires 'stream' to be true");
+        }
+        for (const auto & [key, value] : stream_options.items()) {
+            if (key == "include_usage" || key == "include_obfuscation") {
+                if (!value.is_boolean()) {
+                    throw std::invalid_argument("'stream_options." + key + "' must be a boolean");
+                }
+            } else {
+                throw std::invalid_argument("unsupported 'stream_options' field: " + key);
+            }
+        }
+    }
+
     if (body.contains("stop") && !body.at("stop").is_null()) {
         const json & stop = body.at("stop");
         if (stop.is_array()) {
@@ -669,9 +691,7 @@ void server_chat_completions_context::decorate(json & response) const {
     if (!req.metadata.is_null()) {
         response["metadata"] = req.metadata;
     }
-    if (!req.service_tier.empty()) {
-        response["service_tier"] = req.service_tier;
-    }
+    response["service_tier"] = req.service_tier.empty() ? json(nullptr) : json(req.service_tier);
 }
 
 

@@ -433,6 +433,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
     if (!stream && probs_output.size() > 0) {
         choice["logprobs"] = json{
             {"content", completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs)},
+            {"refusal", nullptr},
         };
     }
 
@@ -948,6 +949,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
         if (prob_output.probs.size() > 0) {
             last_json.at("choices").at(0)["logprobs"] = json {
                 {"content", completion_token_output::probs_vector_to_json({prob_output}, post_sampling_probs)},
+                {"refusal", nullptr},
             };
         }
 

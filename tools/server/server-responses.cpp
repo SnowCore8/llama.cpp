@@ -1237,6 +1237,23 @@ json server_responses_context::make_response(
     if (!response_text.contains("format")) {
         response_text["format"] = json {{"type", "text"}};
     }
+    std::string output_text;
+    if (output.is_array()) {
+        for (const auto & item : output) {
+            if (!item.is_object() || item.value("type", std::string()) != "message") {
+                continue;
+            }
+            const json content = item.value("content", json::array());
+            if (!content.is_array()) {
+                continue;
+            }
+            for (const auto & part : content) {
+                if (part.is_object() && part.value("type", std::string()) == "output_text") {
+                    output_text += part.value("text", std::string());
+                }
+            }
+        }
+    }
     json response = {
         {"id",                 id},
         {"object",             "response"},
@@ -1249,6 +1266,7 @@ json server_responses_context::make_response(
         {"max_output_tokens",  req.max_output_tokens > 0 ? json(req.max_output_tokens) : json(nullptr)},
         {"model",              response_model},
         {"output",             output},
+        {"output_text",        output_text.empty() ? json(nullptr) : json(output_text)},
         {"parallel_tool_calls", req.parallel_tool_calls},
         {"previous_response_id", req.previous_response_id.empty() ? json(nullptr) : json(req.previous_response_id)},
         {"conversation",       req.conversation_id.empty() ? json(nullptr) : json { {"id", req.conversation_id} }},
