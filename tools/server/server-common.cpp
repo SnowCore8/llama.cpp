@@ -1513,6 +1513,12 @@ void oaicompat_content_load_media(json & content, const server_chat_params & opt
             p.erase("input_video");
             p.erase("video_url");
 
+        } else if (type == "refusal") {
+            p["type"] = "text";
+            p["text"] = json_value(p, "refusal", std::string());
+            p.erase("refusal");
+        } else if (type == "file") {
+            throw std::invalid_argument("file content parts are not supported for chat completions");
         } else if (type != "text" && type != "tool_reference") {
             throw std::invalid_argument("unsupported content[].type");
         }

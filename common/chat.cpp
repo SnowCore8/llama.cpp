@@ -467,6 +467,9 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                         msg_part.type = type;
                         if (type == "text" || type == "media_marker") {
                             msg_part.text = part.at("text");
+                        } else if (type == "refusal") {
+                            msg_part.type = "text";
+                            msg_part.text = part.at("refusal");
                         } else if (type == "tool_reference") {
                             // names a request tool, the template renders its definition
                             msg_part.name = part.at("name");
