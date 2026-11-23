@@ -809,10 +809,38 @@ json server_responses_build_params(
         }
         if (type == "function_call_output" || type == "custom_tool_call_output") {
             const json output = item.value("output", json(""));
+            json content;
+            if (output.is_string()) {
+                content = output.get<std::string>();
+            } else if (output.is_array()) {
+                // output may be a list of content parts instead of a plain string
+                json parts = json::array();
+                for (const auto & part : output) {
+                    if (!part.is_object()) {
+                        continue;
+                    }
+                    const std::string part_type = part.value("type", std::string());
+                    if (part_type == "input_text" || part_type == "output_text" || part_type == "text") {
+                        parts.push_back(json {{"type", "text"}, {"text", part.value("text", std::string())}});
+                    } else if (part_type == "input_image") {
+                        const std::string url = part.value("image_url", part.value("url", std::string()));
+                        if (!url.empty()) {
+                            parts.push_back(json {{"type", "image_url"}, {"image_url", {{"url", url}}}});
+                        }
+                    }
+                }
+                if (parts.empty()) {
+                    content = output.dump();
+                } else {
+                    content = parts;
+                }
+            } else {
+                content = output.dump();
+            }
             return json {
                 {"role", "tool"},
                 {"tool_call_id", item.value("call_id", std::string())},
-                {"content", output.is_string() ? output.get<std::string>() : output.dump()},
+                {"content", content},
             };
         }
         if (type == "reasoning") {
@@ -844,10 +872,74 @@ json server_responses_build_params(
         throw std::invalid_argument("unsupported input item type: " + type);
     };
 
+    auto content_is_empty = [](const json & content) {
+        return content.is_null() || (content.is_string() && content.get<std::string>().empty()) || (content.is_array() && content.empty());
+    };
+    auto concat_content = [&content_is_empty](const json & a, const json & b) -> json {
+        if (content_is_empty(a)) {
+            return b;
+        }
+        if (content_is_empty(b)) {
+            return a;
+        }
+        json parts = json::array();
+        auto append = [&parts](const json & content) {
+            if (content.is_string()) {
+                parts.push_back(json {{"type", "text"}, {"text", content}});
+            } else if (content.is_array()) {
+                for (const auto & part : content) {
+                    parts.push_back(part);
+                }
+            }
+        };
+        append(a);
+        append(b);
+        return parts;
+    };
+
     json chat_messages = json::array();
     auto add_chat_message = [&](json message) {
         if (message.contains("content") && message.at("content").is_array()) {
             oaicompat_content_load_media(message["content"], opt, files);
+        }
+        // Responses API sends the text and the tool calls of one model turn as separate
+        // items (message + function_call). Merge them back into one assistant message,
+        // otherwise the chat template renders two consecutive assistant turns.
+        if (message.value("role", std::string()) == "assistant" && !chat_messages.empty()) {
+            json & prev = chat_messages.back();
+            if (prev.value("role", std::string()) == "assistant") {
+                const bool cur_has_calls  = message.contains("tool_calls");
+                const bool prev_has_calls = prev.contains("tool_calls");
+                if (cur_has_calls || prev_has_calls) {
+                    if (cur_has_calls) {
+                        if (!prev_has_calls) {
+                            prev["tool_calls"] = std::move(message["tool_calls"]);
+                        } else {
+                            for (auto & tc : message["tool_calls"]) {
+                                prev["tool_calls"].push_back(std::move(tc));
+                            }
+                        }
+                    }
+                    if (message.contains("content") && !content_is_empty(message["content"])) {
+                        if (prev.contains("content") && !content_is_empty(prev["content"])) {
+                            prev["content"] = concat_content(prev["content"], message["content"]);
+                        } else {
+                            prev["content"] = message["content"];
+                        }
+                    }
+                    if (message.contains("reasoning_content") && message["reasoning_content"].is_string()) {
+                        const std::string reasoning = message["reasoning_content"].get<std::string>();
+                        if (!reasoning.empty()) {
+                            if (prev.contains("reasoning_content") && prev["reasoning_content"].is_string()) {
+                                prev["reasoning_content"] = prev["reasoning_content"].get<std::string>() + reasoning;
+                            } else {
+                                prev["reasoning_content"] = reasoning;
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
         }
         chat_messages.push_back(std::move(message));
     };
@@ -900,6 +992,29 @@ json server_responses_build_params(
         }
         chat_messages = std::move(messages_with_hint);
     }
+    // instructions and text.verbosity are prepended as system messages; merge them with
+    // an existing system message instead of leaving two system messages in a row
+    if (chat_messages.size() > 1) {
+        json merged_messages = json::array();
+        for (auto & message : chat_messages) {
+            if (!merged_messages.empty()
+                    && merged_messages.back().value("role", std::string()) == "system"
+                    && message.value("role", std::string()) == "system") {
+                json & prev = merged_messages.back();
+                if (message.contains("content")) {
+                    if (prev.contains("content")) {
+                        prev["content"] = concat_content(prev["content"], message["content"]);
+                    } else {
+                        prev["content"] = message["content"];
+                    }
+                }
+                continue;
+            }
+            merged_messages.push_back(std::move(message));
+        }
+        chat_messages = std::move(merged_messages);
+    }
+
     inputs.messages = common_chat_msgs_parse_oaicompat(chat_messages);
     inputs.tools = req.tools_parsed;
     if (!req.tool_choice_name.empty()) {
@@ -954,12 +1069,23 @@ json server_responses_build_params(
     if (req.truncation == "auto" && n_ctx > 0 && n_prompt > 0) {
         const int reserve = req.max_output_tokens > 0 ? req.max_output_tokens : 256;
         const int budget  = std::max(1, n_ctx - reserve - 32);
-        while (n_prompt > budget && inputs.messages.size() > 1) {
-            auto it = inputs.messages.begin();
-            if (it->role == "system" && inputs.messages.size() > 1) {
-                ++it;
+        while (n_prompt > budget) {
+            // drop the oldest complete turn; never split an assistant tool call from its results
+            size_t first = 0;
+            while (first < inputs.messages.size() && inputs.messages[first].role == "system") {
+                ++first;
             }
-            inputs.messages.erase(it);
+            if (first + 1 >= inputs.messages.size()) {
+                break;
+            }
+            size_t end = first;
+            do {
+                ++end;
+            } while (end < inputs.messages.size() && inputs.messages[end].role != "user");
+            if (end >= inputs.messages.size()) {
+                break;
+            }
+            inputs.messages.erase(inputs.messages.begin() + first, inputs.messages.begin() + end);
             n_prompt = rebuild_session();
         }
     }
@@ -967,8 +1093,13 @@ json server_responses_build_params(
     json data;
     data["prompt"]      = session.prompt().str();
     data["stream"]      = req.stream;
-    data["temperature"] = req.temperature >= 0.0 ? req.temperature : 1.0;
-    data["top_p"]       = req.top_p >= 0.0 ? req.top_p : 1.0;
+    // keep the server-side sampling defaults when the request does not specify them
+    if (req.temperature >= 0.0) {
+        data["temperature"] = req.temperature;
+    }
+    if (req.top_p >= 0.0) {
+        data["top_p"] = req.top_p;
+    }
     if (req.max_output_tokens > 0) {
         data["n_predict"] = req.max_output_tokens;
     }

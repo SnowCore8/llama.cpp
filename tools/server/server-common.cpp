@@ -1550,7 +1550,33 @@ json oaicompat_chat_params_parse(
     auto tools = json_value(body, "tools", json());
     auto has_tools = tools.is_array() && !tools.empty();
     auto stream = json_value(body, "stream", false);
-    auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
+
+    // tool_choice may be a string or a named-tool object, e.g.
+    // {"type":"function","function":{"name":"read_file"}} or {"type":"tool","name":"read_file"}
+    const json tool_choice_json = json_value(body, "tool_choice", json("auto"));
+    std::string tool_choice = "auto";
+    std::string tool_choice_name;
+    if (tool_choice_json.is_string()) {
+        tool_choice = tool_choice_json.get<std::string>();
+    } else if (tool_choice_json.is_object()) {
+        const std::string type = json_value(tool_choice_json, "type", std::string());
+        if (type == "auto" || type == "none" || type == "required" || type == "any") {
+            tool_choice = type == "any" ? "required" : type;
+        } else if (type == "function") {
+            tool_choice_name = json_value(json_value(tool_choice_json, "function", json::object()), "name", std::string());
+            tool_choice = "required";
+        } else if (type == "tool") {
+            tool_choice_name = json_value(tool_choice_json, "name", std::string());
+            tool_choice = "required";
+        } else {
+            throw std::invalid_argument("invalid 'tool_choice' object type: " + type);
+        }
+        if ((type == "function" || type == "tool") && tool_choice_name.empty()) {
+            throw std::invalid_argument("'tool_choice' must name a tool");
+        }
+    } else if (!tool_choice_json.is_null()) {
+        throw std::invalid_argument("'tool_choice' must be a string or an object");
+    }
 
     if (!opt.use_jinja) {
         if (has_tools) {
@@ -1657,6 +1683,15 @@ json oaicompat_chat_params_parse(
     common_chat_templates_inputs inputs;
     inputs.messages               = common_chat_msgs_parse_oaicompat(messages);
     inputs.tools                  = common_chat_tools_parse_oaicompat(tools);
+    if (!tool_choice_name.empty()) {
+        const auto it = std::find_if(inputs.tools.begin(), inputs.tools.end(), [&](const common_chat_tool & tool) {
+            return tool.name == tool_choice_name;
+        });
+        if (it == inputs.tools.end()) {
+            throw std::invalid_argument("tool_choice refers to an unknown tool: " + tool_choice_name);
+        }
+        inputs.tools = { *it };
+    }
     inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice);
     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();
     inputs.grammar                = grammar;

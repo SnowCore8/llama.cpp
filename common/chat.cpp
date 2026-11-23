@@ -349,6 +349,65 @@ bool common_chat_templates_support_enable_thinking(const common_chat_templates *
     return params.supports_thinking;
 }
 
+// Merge the message shapes that some API adapters produce but chat templates do not
+// expect: consecutive system messages, and one model turn split into an assistant text
+// message followed by a separate assistant tool-call message.
+static void merge_msg_content(common_chat_msg & dst, common_chat_msg & src) {
+    if (src.content.empty() && src.content_parts.empty()) {
+        return;
+    }
+    if (dst.content_parts.empty() && src.content_parts.empty()) {
+        if (!dst.content.empty()) {
+            dst.content += "\n\n";
+        }
+        dst.content += src.content;
+        src.content.clear();
+        return;
+    }
+    if (!dst.content.empty()) {
+        dst.content_parts.insert(dst.content_parts.begin(), common_chat_msg_content_part { "text", dst.content, "" });
+        dst.content.clear();
+    }
+    if (!src.content.empty()) {
+        dst.content_parts.push_back(common_chat_msg_content_part { "text", src.content, "" });
+        src.content.clear();
+    }
+    for (auto & part : src.content_parts) {
+        dst.content_parts.push_back(std::move(part));
+    }
+    src.content_parts.clear();
+}
+
+static void normalize_oaicompat_msgs(std::vector<common_chat_msg> & msgs) {
+    std::vector<common_chat_msg> out;
+    out.reserve(msgs.size());
+    for (auto & msg : msgs) {
+        if (!out.empty()) {
+            auto & prev = out.back();
+            if (prev.role == "system" && msg.role == "system") {
+                merge_msg_content(prev, msg);
+                continue;
+            }
+            if (prev.role == "assistant" && msg.role == "assistant" &&
+                    (!prev.tool_calls.empty() || !msg.tool_calls.empty())) {
+                merge_msg_content(prev, msg);
+                for (auto & tc : msg.tool_calls) {
+                    prev.tool_calls.push_back(std::move(tc));
+                }
+                if (!msg.reasoning_content.empty()) {
+                    if (!prev.reasoning_content.empty()) {
+                        prev.reasoning_content += "\n\n";
+                    }
+                    prev.reasoning_content += msg.reasoning_content;
+                }
+                continue;
+            }
+        }
+        out.push_back(std::move(msg));
+    }
+    msgs = std::move(out);
+}
+
 std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messages) {
     std::vector<common_chat_msg> msgs;
 
@@ -511,6 +570,8 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
         // printf("%s\n", std::string("; messages = ") + messages.dump(2));
         throw std::runtime_error("Failed to parse messages: " + std::string(e.what()));
     }
+
+    normalize_oaicompat_msgs(msgs);
 
     return msgs;
 }
