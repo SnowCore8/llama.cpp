@@ -27,6 +27,7 @@
 #include <map>
 
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -408,6 +409,29 @@ static void normalize_oaicompat_msgs(std::vector<common_chat_msg> & msgs) {
     msgs = std::move(out);
 }
 
+static void validate_tool_message_links(const std::vector<common_chat_msg> & msgs) {
+    std::set<std::string> pending_tool_call_ids;
+    for (const auto & msg : msgs) {
+        if (msg.role == "assistant") {
+            pending_tool_call_ids.clear();
+            for (const auto & tool_call : msg.tool_calls) {
+                if (!tool_call.id.empty()) {
+                    pending_tool_call_ids.insert(tool_call.id);
+                }
+            }
+        } else if (msg.role == "tool") {
+            if (msg.tool_call_id.empty()) {
+                throw std::invalid_argument("tool message must have a 'tool_call_id'");
+            }
+            if (pending_tool_call_ids.find(msg.tool_call_id) == pending_tool_call_ids.end()) {
+                throw std::invalid_argument("tool message has no matching tool call: " + msg.tool_call_id);
+            }
+        } else {
+            pending_tool_call_ids.clear();
+        }
+    }
+}
+
 std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messages) {
     std::vector<common_chat_msg> msgs;
 
@@ -572,6 +596,7 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
     }
 
     normalize_oaicompat_msgs(msgs);
+    validate_tool_message_links(msgs);
 
     return msgs;
 }

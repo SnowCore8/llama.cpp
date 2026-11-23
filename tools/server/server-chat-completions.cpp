@@ -463,30 +463,43 @@ void server_chat_completions_normalize_request(json & body) {
     // legacy message shape
     if (body.contains("messages") && body.at("messages").is_array()) {
         json & messages = body["messages"];
+        std::map<std::string, std::string> legacy_call_ids;
+        size_t message_index = 0;
         for (auto & message : messages) {
             if (!message.is_object()) {
+                ++message_index;
                 continue;
             }
             if (message.value("role", std::string()) == "function") {
                 message["role"] = "tool";
+                if (!message.contains("tool_call_id")) {
+                    auto it = legacy_call_ids.find(message.value("name", std::string()));
+                    if (it != legacy_call_ids.end()) {
+                        message["tool_call_id"] = it->second;
+                    }
+                }
             }
             if (message.contains("function_call") && !message.contains("tool_calls")) {
                 const json & function_call = message.at("function_call");
-                if (!function_call.is_object() || !function_call.contains("name")) {
-                    throw std::invalid_argument("legacy assistant function_call requires a 'name'");
+                if (!function_call.is_object() || !function_call.contains("name") || !function_call.at("name").is_string()) {
+                    throw std::invalid_argument("legacy assistant function_call requires a string 'name'");
                 }
+                const std::string function_name = function_call.at("name").get<std::string>();
                 const json arguments_json = function_call.value("arguments", json(""));
                 const std::string arguments = arguments_json.is_string() ? arguments_json.get<std::string>() : arguments_json.dump();
+                const std::string call_id = "call_legacy_" + std::to_string(message_index);
                 message["tool_calls"] = json::array({ json {
-                    {"id", "call_" + random_string()},
+                    {"id", call_id},
                     {"type", "function"},
                     {"function", json {
-                        {"name", function_call.at("name")},
+                        {"name", function_name},
                         {"arguments", arguments},
                     }},
                 } });
+                legacy_call_ids[function_name] = call_id;
                 message.erase("function_call");
             }
+            ++message_index;
         }
     }
 
