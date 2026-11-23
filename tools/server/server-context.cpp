@@ -1181,6 +1181,9 @@ private:
     // slots / clients
     std::vector<server_slot> slots;
 
+    // round-robin cursor for picking one generating slot per iteration
+    size_t rr_generating_index = 0;
+
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
@@ -3855,17 +3858,26 @@ private:
         // start populating the batch for this iteration
         batch.clear();
 
-        // MTP verification does not batch well beyond two active streams; fall back to
-        // plain decoding so every stream keeps a fair share instead of collapsing to ~30 t/s
-        int n_active_completion = 0;
-        iterate(slots, [&](server_slot & slot) {
-            if (slot.is_processing() && slot.task && slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
-                n_active_completion++;
-            }
-        });
-
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
+
+        // with several generating streams, batch at most two per iteration. MTP verification
+        // is efficient for two streams; larger batches collapse, and the rotation keeps shares fair.
+        std::vector<server_slot *> active_generating;
+        iterate(slots, [&](server_slot & slot) {
+            if (slot.state == SLOT_STATE_GENERATING && slot.task &&
+                    slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME) {
+                active_generating.push_back(&slot);
+            }
+        });
+        const size_t n_rr_streams = std::min<size_t>(2, active_generating.size());
+        std::vector<server_slot *> rr_generating;
+        if (!active_generating.empty()) {
+            for (size_t i = 0; i < n_rr_streams; ++i) {
+                rr_generating.push_back(active_generating[(rr_generating_index + i) % active_generating.size()]);
+            }
+            rr_generating_index = (rr_generating_index + n_rr_streams) % active_generating.size();
+        }
 
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
@@ -3873,6 +3885,10 @@ private:
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                return;
+            }
+
+            if (std::find(rr_generating.begin(), rr_generating.end(), &slot) == rr_generating.end()) {
                 return;
             }
 
@@ -3895,12 +3911,7 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = n_active_completion > 2 ? 0 : slot.get_n_draft_max();
-
-                if (n_draft_max <= 0) {
-                    slot.spec_draft.clear();
-                    slot.spec_draft_q.clear();
-                }
+                const int n_draft_max = slot.get_n_draft_max();
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
