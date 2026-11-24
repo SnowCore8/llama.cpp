@@ -98,7 +98,7 @@ gated_delta_net_cuda(const float * q,
         }
     }
 
-    for (int t = 0; t < n_tokens; t++) {
+    auto token_step = [&](int64_t t) {
         const float * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
         const float * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
         const float * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
@@ -218,6 +218,14 @@ gated_delta_net_cuda(const float * q,
                     }
                 }
             }
+        }
+    };
+
+    // two tokens per iteration amortizes the loop and pointer upkeep
+    for (int64_t t = 0; t < n_tokens; t += 2) {
+        token_step(t);
+        if (t + 1 < n_tokens) {
+            token_step(t + 1);
         }
     }
 
