@@ -2495,6 +2495,7 @@ static inline bool ggml_cuda_fattn_mma_f16_fused(const int cc, const ggml_tensor
     const bool fused_head = (hs == 128 || hs == 256 || hs == 512) &&
         K != nullptr && V != nullptr && K->ne[0] == hs && V->ne[0] == hs;
     if (Q == nullptr || K == nullptr || V == nullptr || !fused_head ||
+            ggml_get_op_params_i32(dst, 4) > 0 ||
             (K->type != GGML_TYPE_Q8_0 && K->type != GGML_TYPE_Q4_0) ||
             (V->type != GGML_TYPE_Q8_0 && V->type != GGML_TYPE_Q4_0) ||
             K->nb[1] % 8 != 0 || K->nb[2] % 8 != 0 || K->nb[3] % 8 != 0 ||
