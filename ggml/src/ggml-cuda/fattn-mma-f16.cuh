@@ -2742,27 +2742,30 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     using fattn_kernel_ptr_t = fattn_kernel_t;
 #endif // defined(GGML_USE_HIP)
     fattn_kernel_t fattn_kernel;
-    auto set_shared_limit = [&]() {
-        static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
-        if (!shared_memory_limit_raised[id]) {
+    auto set_shared_limit = [&](bool & raised) {
+        if (!raised) {
             CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-            shared_memory_limit_raised[id] = true;
+            raised = true;
         }
     };
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if constexpr (DKQ == DV && (DKQ == 128 || DKQ == 256 || DKQ == 512)) {
         if (fused == FATTN_MMA_FUSED_Q8_0) {
             fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, V_is_K_view, false, FATTN_MMA_FUSED_Q8_0>;
-            set_shared_limit();
+            static bool raised_q8[GGML_CUDA_MAX_DEVICES] = {false};
+            set_shared_limit(raised_q8[id]);
         } else if (fused == FATTN_MMA_FUSED_Q4_0) {
             fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, V_is_K_view, false, FATTN_MMA_FUSED_Q4_0>;
-            set_shared_limit();
+            static bool raised_q4[GGML_CUDA_MAX_DEVICES] = {false};
+            set_shared_limit(raised_q4[id]);
         } else if (fused == FATTN_MMA_FUSED_Q8K_Q4V) {
             fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, V_is_K_view, false, FATTN_MMA_FUSED_Q8K_Q4V>;
-            set_shared_limit();
+            static bool raised_q8k_q4v[GGML_CUDA_MAX_DEVICES] = {false};
+            set_shared_limit(raised_q8k_q4v[id]);
         } else if (fused == FATTN_MMA_FUSED_Q4K_Q8V) {
             fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, V_is_K_view, false, FATTN_MMA_FUSED_Q4K_Q8V>;
-            set_shared_limit();
+            static bool raised_q4k_q8v[GGML_CUDA_MAX_DEVICES] = {false};
+            set_shared_limit(raised_q4k_q8v[id]);
         }
     }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
