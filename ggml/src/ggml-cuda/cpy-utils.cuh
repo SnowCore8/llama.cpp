@@ -2,6 +2,7 @@
 
 #include "ggml-common.h"
 #include "convert.cuh"
+#include "q4-f16.cuh"
 
 static __device__ __forceinline__ int best_index_int8(int n, const int8_t * val, float x) {
     if (x <= val[0]) return 0;
@@ -189,6 +190,16 @@ static __device__ void quantize_f32_iq4_nl_block(const float * __restrict__ x, b
 // Wrapper functions for cpy.cu compatibility
 static __device__ void cpy_blck_f32_q4_0(const char * cxi, char * cdsti) {
     quantize_f32_q4_0_block((const float *)cxi, (block_q4_0 *)cdsti);
+}
+
+static __device__ void cpy_blck_f16_q4_0(const char * cxi, char * cdsti) {
+    half2 x[16];
+    const half * src = (const half *) cxi;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        x[i] = *reinterpret_cast<const half2 *>(src + 2*i);
+    }
+    ggml_cuda_q4_f16::cvt_f16x2_to_q4_0(x, *(block_q4_0 *) cdsti);
 }
 
 static __device__ void cpy_blck_f32_q4_1(const char * cxi, char * cdsti) {
