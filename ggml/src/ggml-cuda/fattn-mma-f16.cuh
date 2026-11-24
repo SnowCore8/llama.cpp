@@ -6,7 +6,7 @@
 // Experimental fused q4/q8 Volta multi-stage staging. The measured single-stage
 // path is faster for the current shapes, so keep the multi-stage path opt-in.
 #ifndef GGML_CUDA_FA_FUSED_2STAGE
-#define GGML_CUDA_FA_FUSED_2STAGE 1
+#define GGML_CUDA_FA_FUSED_2STAGE 0
 #endif
 #include "fattn-common.cuh"
 
