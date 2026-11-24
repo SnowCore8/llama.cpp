@@ -883,8 +883,8 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
     GGML_UNUSED_VARS(info);
     return gdn_path::ar;
 #else
-    // Volta uses the FP16 MMA path for the value-split schedule. Other shapes keep the AR kernel.
-    if (volta_mma_available(info.cc)) {
+    // Volta MMA is currently slower than the AR kernel for the model shapes. Keep it opt-in.
+    if (volta_mma_available(info.cc) && getenv("GGML_CUDA_GDN_VOLTA_MMA") != nullptr) {
         if (a.H * a.n_seqs > info.nsm / 2) {
             return gdn_path::ar;
         }
