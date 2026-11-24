@@ -8,6 +8,10 @@
 #ifndef GGML_CUDA_FA_FUSED_2STAGE
 #define GGML_CUDA_FA_FUSED_2STAGE 1
 #endif
+// Stage both K and V raw chunks when K is q8; q4 keeps the fused K loader.
+#ifndef GGML_CUDA_FA_FUSED_BOTH_RAW
+#define GGML_CUDA_FA_FUSED_BOTH_RAW 1
+#endif
 
 // Test variant: prefetch only the next K tile, load V in one stage.
 #ifndef GGML_CUDA_FA_FUSED_K_ONLY
@@ -883,8 +887,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     static_assert(nstages < 2 || nbatch_fa*(stage_D2_V/stage_h2_per_cpy) % stage_nthreads == 0, "bad loop size");
     uint4 stage[stage_chunks > 0 ? stage_chunks : 1];
     fused_raw_chunk v_raw[stage_chunks_V > 0 ? stage_chunks_V : 1];
+    fused_raw_chunk k_raw[stage_chunks_K > 0 ? stage_chunks_K : 1];
     (void) stage;
     (void) v_raw;
+    (void) k_raw;
 #endif // VOLTA_MMA_AVAILABLE
 
     const int k_VKQ_0 = kb0 * nbatch_fa;
@@ -920,6 +926,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 const int64_t i_KV = indices ? max(indices[k_VKQ_0 + iv], 0) : int64_t(k_VKQ_0 + iv);
                 v_raw[i] = flash_attn_ext_f16_load_raw_chunk<fused_V>(V_raw, stride_V_raw, i_KV, kv);
             }
+            if constexpr (GGML_CUDA_FA_FUSED_BOTH_RAW && fused_K == FATTN_MMA_FUSED_Q8_0) {
+                constexpr int stage_chunks_per_row_K = stage_D2_K/stage_h2_per_cpy;
+#pragma unroll
+                for (int i = 0; i < stage_chunks_K; ++i) {
+                    const int ic = stage_tid + i*stage_nthreads;
+                    const int ik = ic/stage_chunks_per_row_K;
+                    const int kk = ic%stage_chunks_per_row_K;
+                    const int64_t i_KV = indices ? max(indices[k_VKQ_0 + ik], 0) : int64_t(k_VKQ_0 + ik);
+                    k_raw[i] = flash_attn_ext_f16_load_raw_chunk<fused_K>(K_raw, stride_K_raw, i_KV, kk);
+                }
+            }
         } else if constexpr (fused && GGML_CUDA_FA_FUSED_K_ONLY) {
             // V is loaded in one stage before VKQ.
         } else if constexpr (fused) {
@@ -950,8 +967,22 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     }
 
     if constexpr (nstages > 1 && fused && GGML_CUDA_FA_FUSED_V_ONLY) {
-        flash_attn_ext_f16_load_tile_fused<fused_K, stride_tile_K, nwarps, nbatch_fa>
-            (K_raw, tile_K, min(nbatch_K2, DKQ/2), stride_K_raw, k_VKQ_0, 0, k_VKQ_sup, indices, oob_check);
+        if constexpr (GGML_CUDA_FA_FUSED_BOTH_RAW && fused_K == FATTN_MMA_FUSED_Q8_0) {
+            constexpr int stage_chunks_per_row_K = stage_D2_K/stage_h2_per_cpy;
+            const int stage_tid = threadIdx.y*warp_size + threadIdx.x;
+#pragma unroll
+            for (int i = 0; i < stage_chunks_K; ++i) {
+                const int ic = stage_tid + i*stage_nthreads;
+                const int ik = ic/stage_chunks_per_row_K;
+                const int kk = ic%stage_chunks_per_row_K;
+                alignas(16) half vals[8];
+                flash_attn_ext_f16_dequant_raw_chunk<fused_K>(k_raw[i], kk, vals);
+                ggml_cuda_memcpy_1<16>(swizzle<stride_tile_K>(tile_K, ik*stride_tile_K + kk*stage_h2_per_cpy, ik), vals);
+            }
+        } else {
+            flash_attn_ext_f16_load_tile_fused<fused_K, stride_tile_K, nwarps, nbatch_fa>
+                (K_raw, tile_K, min(nbatch_K2, DKQ/2), stride_K_raw, k_VKQ_0, 0, k_VKQ_sup, indices, oob_check);
+        }
         __syncthreads();
     }
 
