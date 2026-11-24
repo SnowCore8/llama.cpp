@@ -5684,6 +5684,14 @@ struct test_mul_mat : public test_case {
     }
 };
 
+struct test_mul_mat_ffn : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_FFN";
+    }
+};
+
 // GGML_HINT_SRC0_IS_HADAMARD
 struct test_mul_mat_hadamard : public test_mul_mat {
     test_mul_mat_hadamard(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
@@ -14367,10 +14375,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {8, 1},  8192, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {8, 1}, 16384, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {8, 1}, 32768, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, 512, 4096, {1, 1}, {1, 1}));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, 512, 12288, {1, 1}, {1, 1}));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 12288, 512, 4096, {1, 1}, {1, 1}));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096, 512, 12288, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_ffn(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, 512, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_ffn(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, 512, 12288, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_ffn(GGML_TYPE_Q4_K, GGML_TYPE_F32, 12288, 512, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_ffn(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096, 512, 12288, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 32768, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 32768, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 2048));
 
