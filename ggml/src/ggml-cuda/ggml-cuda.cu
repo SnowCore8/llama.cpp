@@ -34,6 +34,7 @@
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
+#include "ggml-cuda/q4k-mma.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
@@ -2566,6 +2567,13 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    // Opt-in Volta q4_K x F32 tensor-core path for the dense "down" projection.
+    // Must be here rather than only in ggml_cuda_mul_mat_q: on Volta ne11 = 512
+    // takes the cuBLAS branch, so the MMQ entry is never reached for this shape.
+    if (dst->op == GGML_OP_MUL_MAT && ggml_cuda_q4k_mma_try(ctx, src0, src1, dst, ctx.stream(), cc)) {
+        return;
+    }
 
     if (ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne11)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.

@@ -2,6 +2,7 @@
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "q4k-mma.cuh"
 
 #include <cstdint>
 
@@ -212,6 +213,12 @@ void ggml_cuda_mul_mat_q(
     const int    id    = ggml_cuda_get_device();
     const int    cc    = ggml_cuda_info().devices[id].cc;
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+
+    // Opt-in Volta q4_K x F32 tensor-core path for the "down" projection, see
+    // q4k-mma.cu. Any shape or feature mismatch keeps the MMQ path unchanged.
+    if (!ids && !fusion && ggml_cuda_q4k_mma_try(ctx, src0, src1, dst, stream, cc)) {
+        return;
+    }
 
     const size_t ts_src0 = ggml_type_size(src0->type);
     const size_t ts_src1 = ggml_type_size(src1->type);
