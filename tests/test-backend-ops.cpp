@@ -14430,6 +14430,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_0, GGML_TYPE_F32, 256, 8, false, 512, 1, 2048));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 512, 64, 2048));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 512, 1, 2));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 512, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128,  32, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128,  64, 1, 2));

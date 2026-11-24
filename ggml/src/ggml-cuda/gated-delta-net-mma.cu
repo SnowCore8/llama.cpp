@@ -416,14 +416,29 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
 // and uses the 32x8 m8n8k4 tile. The loaders zero the rows of the tile that are
 // past the C-token chunk. Only V == 32 is instantiated.
 
-template <int R, int C> struct matrix_h {
-    half hi[R * C], lo[R * C];
+// Volta-only FP16 operand tile. The generic path keeps using matrix/shared above (BF16,
+// ldmatrix swizzle); this layout is only read by gdn_single_volta and its loaders.
+template <int R, int C> struct matrix_h_volta {
+    // Row-major with two halves of padding per row: Volta reads the operands with plain
+    // shared loads, and the padding keeps 32 consecutive rows on distinct banks.
+    static constexpr int stride = C + 2;
+    half hi[R * stride], lo[R * stride];
 
     static __device__ __forceinline__ int index(int r, int c) {
-        return 2 * ggml_cuda_mma::swizzle<C / 2, half2>(r * (C / 2) + c / 2, r) + c % 2;
+        return r * stride + c;
     }
 
     __device__ __forceinline__ void store2(int r, int c, float2 x) {
+        const int   i = index(r, c);
+        const half2 h = __float22half2_rn(x);
+        *reinterpret_cast<half2 *>(hi + i) = h;
+    }
+
+    __device__ __forceinline__ void store(int r, int c, float x) {
+        hi[index(r, c)] = __float2half_rn(x);
+    }
+
+    __device__ __forceinline__ void store2_lo(int r, int c, float2 x) {
         const int    i       = index(r, c);
         const half2  h       = __float22half2_rn(x);
         const float2 rounded = __half22float2(h);
@@ -431,7 +446,7 @@ template <int R, int C> struct matrix_h {
         *reinterpret_cast<half2 *>(lo + i) = __float22half2_rn(make_float2(x.x - rounded.x, x.y - rounded.y));
     }
 
-    __device__ __forceinline__ void store(int r, int c, float x) {
+    __device__ __forceinline__ void store_lo(int r, int c, float x) {
         const int  i = index(r, c);
         const half h = __float2half_rn(x);
         hi[i]        = h;
@@ -439,14 +454,14 @@ template <int R, int C> struct matrix_h {
     }
 };
 
-template <int C, int V> struct alignas(128) shared_h {
-    matrix_h<C, D> q, k;
-    matrix_h<C, C> p, inverse;
-    matrix_h<C, V> delta;
+template <int C, int V> struct alignas(128) shared_h_volta {
+    matrix_h_volta<C, D> q, k;
+    matrix_h_volta<C, C> p, inverse;
+    matrix_h_volta<C, V> delta;
 
     union {
-        matrix_h<D, V> state;
-        matrix_h<C, V> solved;
+        matrix_h_volta<D, V> state;
+        matrix_h_volta<C, V> solved;
     } scratch;
 
     float lower[C * C], prefix[C], beta[C];
@@ -463,7 +478,7 @@ using b_tile_v = tile<8, 4, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>;
 
 template <bool TRANS, int R, int C>
 static __device__ __forceinline__ void load_a_volta(
-        a_tile_v & t, const matrix_h<R, C> & m, const int row, const int k, const bool low) {
+        a_tile_v & t, const matrix_h_volta<R, C> & m, const int row, const int k, const bool low) {
     const half * data = low ? m.lo : m.hi;
     const int    lane = threadIdx.x;
 #pragma unroll
@@ -490,7 +505,7 @@ static __device__ __forceinline__ void load_a_volta(
 
 template <bool TRANS, int R, int C>
 static __device__ __forceinline__ void load_b_volta(
-        b_tile_v & t, const matrix_h<R, C> & m, const int col, const int k, const bool low) {
+        b_tile_v & t, const matrix_h_volta<R, C> & m, const int col, const int k, const bool low) {
     const half * data = low ? m.lo : m.hi;
     const int    n    = b_tile_v::get_i(0);
 #pragma unroll
@@ -517,7 +532,22 @@ static __device__ __forceinline__ void load_b_volta(
 
 template <int K, bool TA = false, bool TB = false, int AR, int AC, int BR, int BC>
 static __device__ __forceinline__ void product_v(
-        acc_v & c, const matrix_h<AR, AC> & a, const matrix_h<BR, BC> & b, const int row, const int col) {
+        acc_v & c, const matrix_h_volta<AR, AC> & a, const matrix_h_volta<BR, BC> & b, const int row, const int col) {
+#pragma unroll
+    for (int k = 0; k < K; k += 8) {
+        a_tile_v ah;
+        b_tile_v bh;
+        load_a_volta<TA>(ah, a, row, k, false);
+        load_b_volta<TB>(bh, b, col, k, false);
+        mma(c, ah, bh);
+    }
+}
+
+// Three-term product: keeps the residuals of both operands. Used where the recurrent
+// state is updated, since those low bits accumulate over the whole sequence.
+template <int K, bool TA = false, bool TB = false, int AR, int AC, int BR, int BC>
+static __device__ __forceinline__ void product_v_lo(
+        acc_v & c, const matrix_h_volta<AR, AC> & a, const matrix_h_volta<BR, BC> & b, const int row, const int col) {
 #pragma unroll
     for (int k = 0; k < K; k += 8) {
         a_tile_v ah, al;
@@ -526,19 +556,30 @@ static __device__ __forceinline__ void product_v(
         load_a_volta<TA>(al, a, row, k, true);
         load_b_volta<TB>(bh, b, col, k, false);
         load_b_volta<TB>(bl, b, col, k, true);
-        mma(c, al, bh);
-        mma(c, ah, bl);
         mma(c, ah, bh);
+        mma(c, ah, bl);
+        mma(c, al, bh);
     }
 }
 
 template <int R, int C>
-static __device__ __forceinline__ void store_v(matrix_h<R, C> & m, const acc_v & x, const int r, const int c) {
+static __device__ __forceinline__ void store_v(matrix_h_volta<R, C> & m, const acc_v & x, const int r, const int c) {
 #pragma unroll
     for (int i = 0; i < acc_v::ne; i += 2) {
         const int rr = r + acc_v::get_i(i);
         if (rr < R) {
             m.store2(rr, c + acc_v::get_j(i), make_float2(x.x[i], x.x[i + 1]));
+        }
+    }
+}
+
+template <int R, int C>
+static __device__ __forceinline__ void store_v_lo(matrix_h_volta<R, C> & m, const acc_v & x, const int r, const int c) {
+#pragma unroll
+    for (int i = 0; i < acc_v::ne; i += 2) {
+        const int rr = r + acc_v::get_i(i);
+        if (rr < R) {
+            m.store2_lo(rr, c + acc_v::get_j(i), make_float2(x.x[i], x.x[i + 1]));
         }
     }
 }
@@ -557,7 +598,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_volta(ggml_cuda
     static_assert(V == 32, "Volta GDN path is written for V == 32");
     static_assert(C >= 16 && (C & (C - 1)) == 0 && V % N == 0 && D % V == 0, "invalid GDN tile");
     extern __shared__ __align__(128) unsigned char bytes[];
-    auto & s    = *reinterpret_cast<shared_h<C, V> *>(bytes);
+    auto & s    = *reinterpret_cast<shared_h_volta<C, V> *>(bytes);
     const int lane  = threadIdx.x;
     const int warp  = threadIdx.y;
     const int tid   = warp * warp_size + lane;
@@ -620,8 +661,8 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_volta(ggml_cuda
             }
             s.q.store2(t, d, make_float2(q.x * a.scale, q.y * a.scale));
             s.q.store2(t, d + 2, make_float2(q.z * a.scale, q.w * a.scale));
-            s.k.store2(t, d, make_float2(k.x, k.y));
-            s.k.store2(t, d + 2, make_float2(k.z, k.w));
+            s.k.store2_lo(t, d, make_float2(k.x, k.y));
+            s.k.store2_lo(t, d + 2, make_float2(k.z, k.w));
         }
         if (warp == 0) {
             float carry = 0.f;
@@ -679,7 +720,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_volta(ggml_cuda
                     }
                     const float decay = expf(s.prefix[t]);
                     const float vv    = t < valid ? a.v[voff + (t0 + t) * a.sv2 + v] : 0.f;
-                    s.delta.store(t, v, s.beta[t] * (vv - decay * ks.x[i]));
+                    s.delta.store_lo(t, v, s.beta[t] * (vv - decay * ks.x[i]));
                     base_output[ti / warps].x[i] = decay * qs.x[i];
                 }
             }
@@ -746,7 +787,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_volta(ggml_cuda
             const int c = (ti % (V / N)) * N;
             acc_v     x;
             product_v<C, false, true>(x, s.inverse, s.delta, r, c);
-            store_v(s.scratch.solved, x, r, c);
+            store_v_lo(s.scratch.solved, x, r, c);
         }
         __syncthreads();
         for (int ti = (SPLIT_PROJECTION ? warp - 4 : warp); ti < (C / 16) * (V / N) && (!SPLIT_PROJECTION || warp >= 4);
@@ -769,7 +810,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_volta(ggml_cuda
             const int   v = i % V;
             const int   j = s.scratch.solved.index(t, v);
             const float x = __half2float(s.scratch.solved.hi[j]) + __half2float(s.scratch.solved.lo[j]);
-            s.delta.store(t, v, x * expf(s.prefix[valid - 1] - s.prefix[t]));
+            s.delta.store_lo(t, v, x * expf(s.prefix[valid - 1] - s.prefix[t]));
         }
         __syncthreads();
         const float decay = expf(s.prefix[valid - 1]);
@@ -782,7 +823,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_volta(ggml_cuda
             for (int i = 0; i < acc_v::ne; ++i) {
                 state[j].x[i] *= decay;
             }
-            product_v<C, true, true>(state[j], s.k, s.delta, r, c);
+            product_v_lo<C, true, true>(state[j], s.k, s.delta, r, c);
         }
         __syncthreads();
     }
@@ -829,11 +870,11 @@ static bool init_volta(int device) {
     static bool           available[GGML_CUDA_MAX_DEVICES] = {};
     std::call_once(once[device], [device] {
         ggml_cuda_set_device(device);
-        if (sizeof(shared_h<C, V>) > ggml_cuda_info().devices[device].smpbo) {
+        if (sizeof(shared_h_volta<C, V>) > ggml_cuda_info().devices[device].smpbo) {
             return;
         }
         const auto status = cudaFuncSetAttribute((const void *) gdn_single_volta<C, V, BLOCKS>,
-                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(shared_h<C, V>));
+                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(shared_h_volta<C, V>));
         available[device] = status == cudaSuccess;
         if (status != cudaSuccess) {
             (void) cudaGetLastError();
@@ -888,7 +929,7 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
         if (a.H * a.n_seqs > info.nsm / 2) {
             return gdn_path::ar;
         }
-        return init_volta<16, 32, 1>(device) ? gdn_path::volta_slice32_one_block : gdn_path::ar;
+        return init_volta<16, 32, 2>(device) ? gdn_path::volta_slice32_one_block : gdn_path::ar;
     }
 
     // Enable only architectures benchmarked for this schedule. MMA support alone does not imply a speedup.
@@ -925,7 +966,7 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cuda
 #else
 #if !defined(GGML_USE_MUSA)
     if (path == gdn_path::volta_slice32_one_block) {
-        gdn_single_volta<16, 32, 1><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared_h<16, 32>), stream>>>(a);
+        gdn_single_volta<16, 32, 2><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared_h_volta<16, 32>), stream>>>(a);
     } else
 #endif // !defined(GGML_USE_MUSA)
     if (path == gdn_path::slice32_two_blocks) {
