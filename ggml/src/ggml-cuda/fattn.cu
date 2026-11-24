@@ -768,7 +768,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             return BEST_FATTN_KERNEL_VEC;
         }
         // head_dim 512 decode: VEC wins up to ~8k KV, then MMA takes over.
-        if (can_use_vector_kernel && Q->ne[1] == 1 && Q->ne[0] == 512 && K->ne[1] >= 3072 && K->ne[1] <= 8192) {
+        if (can_use_vector_kernel && Q->ne[1] == 1 && Q->ne[0] == 512 && K->ne[1] >= 2560 && K->ne[1] <= 8192) {
             return BEST_FATTN_KERNEL_VEC;
         }
         if (can_use_vector_kernel && Q->ne[1] * gqa_ratio_eff <= 2) {
