@@ -760,7 +760,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
-        // head_dim 256 decode: the vector kernel wins for long KV.
+        // head_dim 128/256 decode: the vector kernel wins for short KV.
+        if (can_use_vector_kernel && Q->ne[1] == 1 && Q->ne[0] == 128 && K->ne[1] >= 256) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
         if (can_use_vector_kernel && Q->ne[1] == 1 && Q->ne[0] == 256 && K->ne[1] >= 256) {
             return BEST_FATTN_KERNEL_VEC;
         }
