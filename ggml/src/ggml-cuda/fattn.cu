@@ -720,7 +720,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
-    const bool can_use_vector_kernel = Q->ne[0] <= (volta_mma_available(cc) ? 512 : 256) && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    const bool can_use_vector_kernel = Q->ne[0] <= (volta_mma_available(cc) ? 512 : 256) && Q->ne[0] % 64 == 0 &&
+        Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
     // GTX 16xx has no tensor cores: use the FMA kernels for dense FA and keep MMA for sparse gathers.
     if (turing_mma_available(cc) && (ggml_cuda_device_has_mma(device) || n_kv_max > 0)) {
@@ -759,8 +760,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
-        // head_dim 256/512 decode: the vector kernel overtakes the GQA tile kernel for long KV
-        if (can_use_vector_kernel && Q->ne[1] == 1 && (Q->ne[0] == 256 || Q->ne[0] == 512) && K->ne[1] >= 2048) {
+        // head_dim 256 decode: the vector kernel wins for long KV.
+        if (can_use_vector_kernel && Q->ne[1] == 1 && Q->ne[0] == 256 && K->ne[1] >= 2048) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
+        // head_dim 512 decode: VEC wins up to ~8k KV, then MMA takes over.
+        if (can_use_vector_kernel && Q->ne[1] == 1 && Q->ne[0] == 512 && K->ne[1] >= 2048 && K->ne[1] <= 8192) {
             return BEST_FATTN_KERNEL_VEC;
         }
         if (can_use_vector_kernel && Q->ne[1] * gqa_ratio_eff <= 2) {
