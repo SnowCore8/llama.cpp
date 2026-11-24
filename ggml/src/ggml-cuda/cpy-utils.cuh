@@ -193,13 +193,13 @@ static __device__ void cpy_blck_f32_q4_0(const char * cxi, char * cdsti) {
 }
 
 static __device__ void cpy_blck_f16_q4_0(const char * cxi, char * cdsti) {
-    half2 x[16];
     const half * src = (const half *) cxi;
+    float x[QK4_0];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        x[i] = *reinterpret_cast<const half2 *>(src + 2*i);
+    for (int i = 0; i < QK4_0; ++i) {
+        x[i] = __half2float(src[i]);
     }
-    ggml_cuda_q4_f16::cvt_f16x2_to_q4_0(x, *(block_q4_0 *) cdsti);
+    quantize_f32_q4_0_block(x, (block_q4_0 *) cdsti);
 }
 
 static __device__ void cpy_blck_f32_q4_1(const char * cxi, char * cdsti) {
