@@ -863,22 +863,29 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr int stride_tile_K = swz ? nbatch_K2 : nbatch_K2 + 4;
     constexpr int stride_tile_V = V_is_K_view ? stride_tile_K : (swz ? nbatch_V2 : nbatch_V2 + 4);
 
-#ifdef VOLTA_MMA_AVAILABLE
-    // The Volta 2-stage pipeline stages the next K/V tile in registers. The loads are issued before the MMA
-    // instructions that do not depend on them and are copied to SRAM afterwards.
+    // The 2-stage pipeline sizes the fused raw buffers, and the fused load calls below are not
+    // Volta-only, so the constants and buffers are declared before the arch guard.
     constexpr int stage_nthreads   = nwarps*warp_size;
     constexpr int stage_h2_per_cpy = 4; // 16 bytes per copy
     constexpr int stage_D2_K       = nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2;
     constexpr int stage_D2_V       = nbatch_V2 < DV/2  ? nbatch_V2 : DV/2;
     constexpr int stage_chunks_K   = nbatch_fa*(stage_D2_K/stage_h2_per_cpy)/stage_nthreads;
     constexpr int stage_chunks_V   = nbatch_fa*(stage_D2_V/stage_h2_per_cpy)/stage_nthreads;
+    constexpr int fused_K = ggml_cuda_fused_k_type(fused);
+    constexpr int fused_V = ggml_cuda_fused_v_type(fused);
+    fused_raw_chunk v_raw[stage_chunks_V > 0 ? stage_chunks_V : 1];
+    fused_raw_chunk k_raw[stage_chunks_K > 0 ? stage_chunks_K : 1];
+    (void) v_raw;
+    (void) k_raw;
+
+#ifdef VOLTA_MMA_AVAILABLE
+    // The Volta 2-stage pipeline stages the next K/V tile in registers. The loads are issued before the MMA
+    // instructions that do not depend on them and are copied to SRAM afterwards.
     constexpr int stage_chunks     = stage_chunks_K > stage_chunks_V ? stage_chunks_K : stage_chunks_V;
     constexpr int stage_block_bytes_K = ggml_cuda_fused_k_type(fused) == FATTN_MMA_FUSED_Q8_0 ? sizeof(block_q8_0) : sizeof(block_q4_0);
     constexpr int stage_block_bytes_V = ggml_cuda_fused_v_type(fused) == FATTN_MMA_FUSED_Q8_0 ? sizeof(block_q8_0) : sizeof(block_q4_0);
     constexpr int stage_row_bytes_K = (stage_D2_K/16)*stage_block_bytes_K;
     constexpr int stage_row_bytes_V = (stage_D2_V/16)*stage_block_bytes_V;
-    constexpr int fused_K = ggml_cuda_fused_k_type(fused);
-    constexpr int fused_V = ggml_cuda_fused_v_type(fused);
     static_assert(nstages < 2 || stage_chunks_K > 0, "bad K stage size");
     static_assert(nstages < 2 || stage_chunks_V > 0, "bad V stage size");
     static_assert(nstages < 2 || stage_D2_K % stage_h2_per_cpy == 0, "bad K stage alignment");
@@ -886,11 +893,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     static_assert(nstages < 2 || nbatch_fa*(stage_D2_K/stage_h2_per_cpy) % stage_nthreads == 0, "bad loop size");
     static_assert(nstages < 2 || nbatch_fa*(stage_D2_V/stage_h2_per_cpy) % stage_nthreads == 0, "bad loop size");
     uint4 stage[stage_chunks > 0 ? stage_chunks : 1];
-    fused_raw_chunk v_raw[stage_chunks_V > 0 ? stage_chunks_V : 1];
-    fused_raw_chunk k_raw[stage_chunks_K > 0 ? stage_chunks_K : 1];
     (void) stage;
-    (void) v_raw;
-    (void) k_raw;
 #endif // VOLTA_MMA_AVAILABLE
 
     const int k_VKQ_0 = kb0 * nbatch_fa;
