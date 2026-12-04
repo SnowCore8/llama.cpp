@@ -117,16 +117,12 @@ if (CUDAToolkit_FOUND)
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu")
     list(APPEND GGML_SOURCES_CUDA "q4k-mma.cu") # opt-in Volta q4_K down tensor-core path
-    file(GLOB   SRCS "template-instances/fattn-tile*.cu")
-    list(APPEND GGML_SOURCES_CUDA ${SRCS})
-    file(GLOB   SRCS "template-instances/fattn-mma*.cu")
-    list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmq*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmf*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
-    ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
+    ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
     if (GGML_CUDA_MMQ_ARCH)
@@ -302,6 +298,8 @@ if (CUDAToolkit_FOUND)
             ggml_cuda_mul_mat_q=ggml_cuda_mul_mat_q_dp4a
             ggml_cuda_should_use_mmq=ggml_cuda_should_use_mmq_dp4a
             ggml_cuda_mmq_fusion_is_efficient=ggml_cuda_mmq_fusion_is_efficient_dp4a
+            ggml_cuda_mmq_get_prec_src1=ggml_cuda_mmq_get_prec_src1_dp4a
+            ggml_cuda_mmq_prec_src1_supported=ggml_cuda_mmq_prec_src1_supported_dp4a
             mul_mat_q_case=mul_mat_q_case_dp4a
             mul_mat_q_switch_J=mul_mat_q_switch_J_dp4a
         )
