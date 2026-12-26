@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 // Opt-in Volta (sm_70) tensor-core path for the dense "down" q4_K matmul:
 //   dst[M,N] = dequantize_q4_K(src0)[M,K] * src1[K,N]

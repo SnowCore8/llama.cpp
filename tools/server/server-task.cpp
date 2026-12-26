@@ -11,6 +11,7 @@
 #include "server-common.h"
 
 #include <algorithm>
+#include <cmath>
 #include <sstream>
 
 //
@@ -238,12 +239,21 @@ json result_prompt_progress::to_json() const {
     };
 }
 
+static std::string string_lstrip_space(const std::string & str) {
+    const size_t start = str.find_first_not_of(" \t\n\r");
+    return start == std::string::npos ? std::string() : str.substr(start);
+}
+
+// Preserve the documented /completion stop_type values. Responses maps the detailed causes separately.
 static inline std::string stop_type_to_str(stop_type type) {
     switch (type) {
-        case STOP_TYPE_EOS:   return "eos";
-        case STOP_TYPE_WORD:  return "word";
-        case STOP_TYPE_LIMIT: return "limit";
-        default:              return "none";
+        case STOP_TYPE_EOS:               return "eos";
+        case STOP_TYPE_WORD:              return "word";
+        case STOP_TYPE_LIMIT_TOKEN:
+        case STOP_TYPE_LIMIT_CONTEXT:
+        case STOP_TYPE_LIMIT_INDENTATION:
+        case STOP_TYPE_LIMIT_TIME:        return "limit";
+        default:                          return "none";
     }
 }
 
@@ -530,7 +540,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
 json server_task_result_cmpl_final::to_json_oaicompat_asr() {
     json event = json {
         {"type",  "transcript.text.done"},
-        {"text",  oaicompat_msg.content},
+        {"text",  string_lstrip_space(oaicompat_msg.content)},
         {"usage", json {
             {"type",         "tokens"},
             {"input_tokens",  n_prompt_tokens},
@@ -817,6 +827,7 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)
     thinking_block_started = state.thinking_block_started;
     text_block_started     = state.text_block_started;
+    asr_text_started       = state.asr_text_started;
 
 
     // track if the accumulated message has any reasoning content
@@ -829,6 +840,9 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
         }
         if (!diff.content_delta.empty() && !state.text_block_started) {
             state.text_block_started = true;
+        }
+        if (!string_lstrip_space(diff.content_delta).empty()) {
+            state.asr_text_started = true;
         }
     }
 }
@@ -975,12 +989,16 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
 json server_task_result_cmpl_partial::to_json_oaicompat_asr() {
     // only the parsed content is the transcript, e.g. the "language XXX" prefix of Qwen3-ASR is reasoning
     json events = json::array();
+    bool started = asr_text_started;
     for (const auto & diff : oaicompat_msg_diffs) {
-        if (!diff.content_delta.empty()) {
+        // no leading space in the transcript
+        const std::string delta = started ? diff.content_delta : string_lstrip_space(diff.content_delta);
+        if (!delta.empty()) {
             events.push_back({
                 {"type", "transcript.text.delta"},
-                {"delta", diff.content_delta},
+                {"delta", delta},
             });
+            started = true;
         }
     }
     return events;
@@ -1216,6 +1234,17 @@ json server_task_result_metrics::to_json() {
     return json{};
 }
 
+// whole numbers are printed in full, the default stream precision rounds them to 6 digits
+static std::string metric_value_str(double value) {
+    if (value == std::floor(value) && std::fabs(value) < 9007199254740992.0) { // 2^53
+        return std::to_string((int64_t) value);
+    }
+
+    std::ostringstream ss;
+    ss << value;
+    return ss.str();
+}
+
 // metrics definition: https://prometheus.io/docs/practices/naming/#metric-names
 std::string server_task_result_metrics::to_metrics() {
     const std::vector<metric_item> counters = {
@@ -1248,6 +1277,14 @@ std::string server_task_result_metrics::to_metrics() {
             "Largest observed sequence length (prompt + generation)",
             (double) metrics.n_tokens_max
         }, {
+            "kv_preemptions_total",
+            "Requests paused to recompute later because the KV cache was full",
+            (double) metrics.n_kv_preempted
+        }, {
+            "kv_preempted_tokens_total",
+            "Tokens whose KV cells were freed by preemption and must be recomputed",
+            (double) metrics.n_kv_preempted_tokens
+        }, {
             "spec_decode_num_draft_tokens_total",
             "Speculative: Total draft tokens generated",
             (double) metrics.n_draft_tokens
@@ -1259,6 +1296,34 @@ std::string server_task_result_metrics::to_metrics() {
             "spec_decode_num_drafts_total",
             "Speculative: Total speculative decoding verification steps",
             (double) metrics.n_draft_verif_steps
+        }, {
+            "prompt_cache_disk_saves_total",
+            "Disk prompt cache: Number of prompts saved",
+            (double) cache_disk.n_saves
+        }, {
+            "prompt_cache_disk_save_bytes_total",
+            "Disk prompt cache: Number of bytes written",
+            (double) cache_disk.size_saved
+        }, {
+            "prompt_cache_disk_save_seconds_total",
+            "Disk prompt cache: Total time spent saving prompts",
+            cache_disk.t_save / 1.e6
+        }, {
+            "prompt_cache_disk_loads_total",
+            "Disk prompt cache: Number of prompts loaded",
+            (double) cache_disk.n_loads
+        }, {
+            "prompt_cache_disk_load_bytes_total",
+            "Disk prompt cache: Number of bytes read",
+            (double) cache_disk.size_loaded
+        }, {
+            "prompt_cache_disk_load_seconds_total",
+            "Disk prompt cache: Total time spent loading prompts",
+            cache_disk.t_load / 1.e6
+        }, {
+            "prompt_cache_disk_evictions_total",
+            "Disk prompt cache: Number of files removed to stay under the size limit",
+            (double) cache_disk.n_evictions
         },
     };
 
@@ -1283,6 +1348,14 @@ std::string server_task_result_metrics::to_metrics() {
             "n_busy_slots_per_decode",
             "Average number of busy slots per llama_decode() call",
             (double) metrics.n_busy_slots / std::max((double) metrics.n_decode, 1.0)
+        }, {
+            "prompt_cache_disk_files",
+            "Disk prompt cache: Number of files in the directory",
+            (double) cache_disk.n_files
+        }, {
+            "prompt_cache_disk_bytes",
+            "Disk prompt cache: Size of the directory in bytes",
+            (double) cache_disk.size
         },
     };
 
@@ -1292,12 +1365,18 @@ std::string server_task_result_metrics::to_metrics() {
         for (const auto & item : items) {
             prometheus << "# HELP llamacpp:" << item.name << " " << item.description << "\n"
                        << "# TYPE llamacpp:" << item.name << " " << type             << "\n"
-                       << "llamacpp:"        << item.name << " " << item.value       << "\n";
+                       << "llamacpp:"        << item.name << " " << metric_value_str(item.value) << "\n";
         }
     };
 
     add_items("counter", counters);
     add_items("gauge",   gauges);
+
+    prometheus << "# HELP llamacpp:prompt_cache_disk_skips_total Disk prompt cache: Number of saves skipped by reason\n"
+               << "# TYPE llamacpp:prompt_cache_disk_skips_total counter\n"
+               << "llamacpp:prompt_cache_disk_skips_total{reason=\"lora\"} "       << cache_disk.n_skips_lora       << "\n"
+               << "llamacpp:prompt_cache_disk_skips_total{reason=\"min_tokens\"} " << cache_disk.n_skips_min_tokens << "\n"
+               << "llamacpp:prompt_cache_disk_skips_total{reason=\"quota\"} "      << cache_disk.n_skips_quota      << "\n";
 
     // labeled counter: one time series per draft position
     if (!metrics.n_accepted_per_pos.empty()) {

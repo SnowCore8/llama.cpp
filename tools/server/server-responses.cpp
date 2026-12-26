@@ -918,7 +918,7 @@ json server_responses_build_params(
     json chat_messages = json::array();
     auto add_chat_message = [&](json message) {
         if (message.contains("content") && message.at("content").is_array()) {
-            oaicompat_content_load_media(message["content"], opt, files);
+            oaicompat_content_load_media(message["content"], opt, files, get_media_marker());
         }
         // Responses API sends the text and the tool calls of one model turn as separate
         // items (message + function_call). Merge them back into one assistant message,
@@ -1226,6 +1226,19 @@ void server_responses_context::publish(const json & events) const {
     }
 }
 
+static const char * responses_incomplete_reason(stop_type stop) {
+    switch (stop) {
+        case STOP_TYPE_LIMIT_TOKEN:       return "max_output_tokens";
+        case STOP_TYPE_LIMIT_CONTEXT:     return "context_limit";
+        case STOP_TYPE_LIMIT_INDENTATION: return "indentation_limit";
+        case STOP_TYPE_LIMIT_TIME:        return "time_limit";
+        case STOP_TYPE_NONE:
+        case STOP_TYPE_EOS:
+        case STOP_TYPE_WORD:              return nullptr;
+    }
+    return nullptr;
+}
+
 json server_responses_context::make_response(
         const std::string & status,
         const json & output,
@@ -1284,9 +1297,7 @@ json server_responses_context::make_response(
         {"safety_identifier",  req.safety_identifier.empty() ? json(nullptr) : json(req.safety_identifier)},
         {"service_tier",       req.service_tier.empty() ? json(nullptr) : json(req.service_tier)},
     };
-    if (status == "completed") {
-        response["completed_at"] = (int64_t) std::time(0);
-    }
+    response["completed_at"] = status == "completed" ? json((int64_t) std::time(0)) : json(nullptr);
     return response;
 }
 
@@ -1385,7 +1396,7 @@ std::string server_responses_context::custom_tool_input(const std::string & argu
     return arguments;
 }
 
-json server_responses_context::output_from_msg(const common_chat_msg & msg) const {
+json server_responses_context::output_from_msg(const common_chat_msg & msg, const std::string & final_status) const {
     json output = json::array();
     if (!msg.reasoning_content.empty()) {
         output.push_back(reasoning_item("rs_" + random_string(), msg.reasoning_content, "completed"));
@@ -1405,10 +1416,13 @@ json server_responses_context::output_from_msg(const common_chat_msg & msg) cons
             break;
         }
     }
+    if (final_status != "completed" && !output.empty()) {
+        output.back()["status"] = final_status;
+    }
     return output;
 }
 
-json server_responses_context::output_from_stream() const {
+json server_responses_context::output_from_stream(const std::string & final_status) const {
     std::vector<std::pair<size_t, json>> items;
     if (reasoning.added) {
         items.emplace_back(reasoning.output_index, reasoning_item(reasoning.id, reasoning.text, "completed"));
@@ -1430,6 +1444,9 @@ json server_responses_context::output_from_stream() const {
     json output = json::array();
     for (auto & item : items) {
         output.push_back(std::move(item.second));
+    }
+    if (final_status != "completed" && !output.empty()) {
+        output.back()["status"] = final_status;
     }
     return output;
 }
@@ -1786,11 +1803,12 @@ json server_responses_context::finish(const server_task_result_cmpl_final & resu
 
     finalize_items(events);
 
-    const bool incomplete = result.truncated || result.stop == STOP_TYPE_LIMIT;
+    const char * incomplete_reason = responses_incomplete_reason(result.stop);
+    const bool incomplete = result.truncated || incomplete_reason != nullptr;
     const json usage      = usage_from(result);
-    const json details    = incomplete ? json {{"reason", "max_output_tokens"}} : json(nullptr);
+    const json details    = incomplete ? json {{"reason", incomplete_reason ? incomplete_reason : "max_output_tokens"}} : json(nullptr);
     const std::string status = incomplete ? "incomplete" : "completed";
-    const json response   = make_response(status, output_from_stream(), usage, nullptr, details);
+    const json response   = make_response(status, output_from_stream(status), usage, nullptr, details);
 
     if (incomplete) {
         push(events, "response.incomplete", json {{"response", response}});
@@ -1822,11 +1840,12 @@ json server_responses_context::final_response(const server_task_result_cmpl_fina
         message_logprobs = std::move(list);
     }
 
-    const bool incomplete = result.truncated || result.stop == STOP_TYPE_LIMIT;
+    const char * incomplete_reason = responses_incomplete_reason(result.stop);
+    const bool incomplete = result.truncated || incomplete_reason != nullptr;
     const json usage      = usage_from(result);
-    const json details    = incomplete ? json {{"reason", "max_output_tokens"}} : json(nullptr);
+    const json details    = incomplete ? json {{"reason", incomplete_reason ? incomplete_reason : "max_output_tokens"}} : json(nullptr);
     const std::string status = incomplete ? "incomplete" : "completed";
-    const json response   = make_response(status, output_from_msg(msg), usage, nullptr, details);
+    const json response   = make_response(status, output_from_msg(msg, status), usage, nullptr, details);
     store_response(response);
     return response;
 }

@@ -247,8 +247,8 @@ private:
             const json & error,
             const json & incomplete_details) const;
     json usage_from(const server_task_result_cmpl_final & result) const;
-    json output_from_msg(const common_chat_msg & msg) const;
-    json output_from_stream() const;
+    json output_from_msg(const common_chat_msg & msg, const std::string & final_status = "completed") const;
+    json output_from_stream(const std::string & final_status = "completed") const;
     json message_item(const std::string & item_id, const std::string & text, const std::string & status) const;
     json reasoning_item(const std::string & item_id, const std::string & text, const std::string & status) const;
     json function_call_item(
